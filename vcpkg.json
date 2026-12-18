@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "debevec-rtx",
+  "version": "0.1.0",
+  "dependencies": [
+    "glfw3",
+    {
+      "name": "imgui",
+      "features": [
+        "glfw-binding",
+        "vulkan-binding",
+        "docking-experimental"
+      ]
+    },
+    "vulkan-memory-allocator",
+    "glm",
+    "volk",
+    "tiff",
+    "stb",
+    "tinyexr",
+    "nlohmann-json",
+    "gtest"
+  ]
+}

@@ -1,0 +1,1210 @@
+#define VOLK_IMPLEMENTATION
+#include "platform/vk_context.h"
+
+#define VMA_IMPLEMENTATION
+#include <vk_mem_alloc.h>
+
+#include <windows.h>
+#include <dxgi1_6.h>
+
+#include <GLFW/glfw3.h>
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#include <sl.h>
+#include <sl_consts.h>
+#include <sl_dlss.h>
+#include <sl_dlss_d.h>
+#include <sl_dlss_g.h>
+#include <sl_reflex.h>
+#include <sl_helpers_vk.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace rnl {
+
+namespace {
+
+VKAPI_ATTR VkBool32 VKAPI_CALL vkDebugCallback(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT,
+    const VkDebugUtilsMessengerCallbackDataEXT* data,
+    void* userData)
+{
+    auto* ctx = static_cast<VkContext*>(userData);
+    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT && ctx) {
+        ctx->validationErrorCount++;
+    }
+    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT && data && data->pMessage) {
+        std::fprintf(stderr, "[VK_%s] %s\n",
+            (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "ERROR" : "WARN",
+            data->pMessage);
+    }
+    return VK_FALSE;
+}
+
+void slLogCallback(sl::LogType type, const char* msg) {
+    if (type == sl::LogType::eError && msg) {
+        std::fprintf(stderr, "[SL_ERR] %s", msg);
+    }
+}
+
+GLFWmonitor* findBestMonitorForWindow(GLFWwindow* win) {
+    int monCount = 0;
+    GLFWmonitor** mons = glfwGetMonitors(&monCount);
+    if (!mons || monCount <= 0) return glfwGetPrimaryMonitor();
+    if (!win) return mons[0];
+
+    int wx = 0, wy = 0, ww = 0, wh = 0;
+    glfwGetWindowPos(win, &wx, &wy);
+    glfwGetWindowSize(win, &ww, &wh);
+
+    GLFWmonitor* best = mons[0];
+    int bestOverlap = -1;
+    for (int i = 0; i < monCount; ++i) {
+        int mx = 0, my = 0;
+        glfwGetMonitorPos(mons[i], &mx, &my);
+        const GLFWvidmode* vm = glfwGetVideoMode(mons[i]);
+        if (!vm) continue;
+        int mw = vm->width;
+        int mh = vm->height;
+        int ox = std::max(0, std::min(wx + ww, mx + mw) - std::max(wx, mx));
+        int oy = std::max(0, std::min(wy + wh, my + mh) - std::max(wy, my));
+        int overlap = ox * oy;
+        if (overlap > bestOverlap) {
+            bestOverlap = overlap;
+            best = mons[i];
+        }
+    }
+    return best;
+}
+
+} // namespace
+
+VkContext::~VkContext() {
+    shutdown();
+}
+
+bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
+    if (initialized_) return true;
+
+    PFN_vkGetInstanceProcAddr slGipa = nullptr;
+
+    // 1. Initialize Streamline before Vulkan instance/device creation (interposer mode on ARM64)
+    if (desc.enableStreamline) {
+        sl::Preferences slPref{};
+        sl::Feature slFeats[] = {
+            sl::kFeatureDLSS,
+            sl::kFeatureDLSS_RR,
+            sl::kFeatureDLSS_G,
+            sl::kFeatureReflex,
+        };
+        slPref.featuresToLoad = slFeats;
+        slPref.numFeaturesToLoad = 4;
+        slPref.renderAPI = sl::RenderAPI::eVulkan;
+        slPref.logLevel = sl::LogLevel::eDefault;
+        slPref.logMessageCallback = slLogCallback;
+        slPref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
+        slPref.applicationId = 231313132;
+        slPref.engine = sl::EngineType::eCustom;
+        slPref.engineVersion = "1.0.0";
+        slPref.projectId = "a0f57b54-1daf-4934-90ae-c4035c19df04";
+
+        sl::Result slRes = slInit(slPref, sl::kSDKVersion);
+        if (slRes == sl::Result::eOk) {
+            HMODULE slMod = LoadLibraryA("sl.interposer.dll");
+            if (slMod) {
+                slGipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(slMod, "vkGetInstanceProcAddr"));
+                if (slGipa) {
+                    volkInitializeCustom(slGipa);
+                    streamlineActive_ = true;
+                    caps.streamlineLoaded = true;
+                }
+            }
+        }
+    }
+
+    if (!streamlineActive_) {
+        if (volkInitialize() != VK_SUCCESS) {
+            if (err) *err = "volkInitialize failed";
+            return false;
+        }
+    }
+
+    if (!desc.headless) {
+        if (streamlineActive_ && slGipa) {
+            // Ensure GLFW uses Streamline's interposer loader so vkCreateWin32SurfaceKHR is hooked.
+            glfwInitVulkanLoader(slGipa);
+        }
+        if (!glfwInit()) {
+            if (err) *err = "glfwInit failed";
+            return false;
+        }
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        glfwWindowHint(GLFW_AUTO_ICONIFY, GLFW_FALSE);
+        windowedW_ = static_cast<int>(desc.windowWidth);
+        windowedH_ = static_cast<int>(desc.windowHeight);
+        window = glfwCreateWindow(
+            windowedW_,
+            windowedH_,
+            desc.windowTitle,
+            nullptr,
+            nullptr);
+        if (!window) {
+            if (err) *err = "glfwCreateWindow failed";
+            return false;
+        }
+        glfwGetWindowPos(window, &windowedX_, &windowedY_);
+        if (desc.fullscreen) {
+            setFullscreen(true);
+        }
+    }
+
+    uint32_t layerCount = 0;
+    vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
+    std::vector<VkLayerProperties> layers(layerCount);
+    vkEnumerateInstanceLayerProperties(&layerCount, layers.data());
+    bool hasVal = false;
+    for (const auto& l : layers) {
+        if (std::strcmp(l.layerName, "VK_LAYER_KHRONOS_validation") == 0) hasVal = true;
+    }
+
+    std::vector<const char*> instExts = {
+        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+        VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
+        VK_KHR_SURFACE_EXTENSION_NAME,
+        VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
+        VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,
+    };
+    if (!desc.headless) {
+        uint32_t glfwExtCount = 0;
+        const char** glfwExts = glfwGetRequiredInstanceExtensions(&glfwExtCount);
+        for (uint32_t i = 0; i < glfwExtCount; ++i) {
+            if (std::find_if(instExts.begin(), instExts.end(), [&](const char* e) {
+                    return std::strcmp(e, glfwExts[i]) == 0;
+                }) == instExts.end()) {
+                instExts.push_back(glfwExts[i]);
+            }
+        }
+    }
+
+    if (streamlineActive_) {
+        sl::Feature slReqs[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureDLSS_G, sl::kFeatureReflex};
+        for (sl::Feature feat : slReqs) {
+            sl::FeatureRequirements req{};
+            if (slGetFeatureRequirements(feat, req) == sl::Result::eOk) {
+                for (uint32_t ei = 0; ei < req.vkNumInstanceExtensions; ++ei) {
+                    const char* extName = req.vkInstanceExtensions[ei];
+                    if (extName && std::find_if(instExts.begin(), instExts.end(), [&](const char* e) {
+                            return std::strcmp(e, extName) == 0;
+                        }) == instExts.end()) {
+                        instExts.push_back(extName);
+                    }
+                }
+            }
+        }
+    }
+
+    VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    appInfo.pApplicationName = "Debevec-RNL-RTX";
+    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
+    appInfo.pEngineName = "Debevec-RNL-RTX-Blackwell";
+    appInfo.apiVersion = VK_API_VERSION_1_4;
+
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &appInfo;
+    ici.enabledExtensionCount = static_cast<uint32_t>(instExts.size());
+    ici.ppEnabledExtensionNames = instExts.data();
+    const char* valLayerName = "VK_LAYER_KHRONOS_validation";
+    if (desc.enableValidation && hasVal) {
+        ici.enabledLayerCount = 1;
+        ici.ppEnabledLayerNames = &valLayerName;
+        validationActive = true;
+    }
+
+    if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) {
+        if (err) *err = "vkCreateInstance failed";
+        return false;
+    }
+    volkLoadInstance(instance);
+
+    if (validationActive && vkCreateDebugUtilsMessengerEXT) {
+        VkDebugUtilsMessengerCreateInfoEXT dmci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+        dmci.messageSeverity =
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        dmci.messageType =
+            VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+            VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+            VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+        dmci.pfnUserCallback = vkDebugCallback;
+        dmci.pUserData = this;
+        vkCreateDebugUtilsMessengerEXT(instance, &dmci, nullptr, &debugMessenger_);
+    }
+
+    if (!desc.headless) {
+        HWND hwnd = glfwGetWin32Window(window);
+        if (vkCreateWin32SurfaceKHR && hwnd) {
+            VkWin32SurfaceCreateInfoKHR wsci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+            wsci.hinstance = GetModuleHandleW(nullptr);
+            wsci.hwnd = hwnd;
+            if (vkCreateWin32SurfaceKHR(instance, &wsci, nullptr, &surface) != VK_SUCCESS) {
+                if (err) *err = "vkCreateWin32SurfaceKHR failed";
+                return false;
+            }
+        } else if (glfwCreateWindowSurface(instance, window, nullptr, &surface) != VK_SUCCESS) {
+            if (err) *err = "glfwCreateWindowSurface failed";
+            return false;
+        }
+    }
+
+    // 2. Select GPU0 strictly by NVIDIA proprietary driverID (exclude Mesa Dozen GPU1)
+    uint32_t gpuCount = 0;
+    vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);
+    std::vector<VkPhysicalDevice> gpus(gpuCount);
+    vkEnumeratePhysicalDevices(instance, &gpuCount, gpus.data());
+
+    for (auto pd : gpus) {
+        VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
+        vkGetPhysicalDeviceProperties2(pd, &p2);
+        if (p2.properties.vendorID == 0x10DE && dp.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY) {
+            physicalDevice = pd;
+            caps.gpuName = p2.properties.deviceName;
+            caps.apiVersion = p2.properties.apiVersion;
+            break;
+        }
+    }
+    if (!physicalDevice) {
+        if (err) *err = "Failed to find NVIDIA proprietary Vulkan GPU0";
+        return false;
+    }
+
+    // 3. Query supported features & properties
+    VkPhysicalDeviceVideoMaintenance1FeaturesKHR vidMaintFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR};
+    VkPhysicalDeviceVideoEncodeAV1FeaturesKHR av1EncFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR, &vidMaintFeat};
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT repCompFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT, &av1EncFeat};
+    VkPhysicalDevicePresentIdFeaturesKHR presentIdFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, &repCompFeat};
+    VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR uilFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR, &presentIdFeat};
+    VkPhysicalDeviceOpticalFlowFeaturesNV ofFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV, &uilFeat};
+    VkPhysicalDeviceCooperativeVectorFeaturesNV coopVecFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV, &ofFeat};
+    VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV lssFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_LINEAR_SWEPT_SPHERES_FEATURES_NV, &coopVecFeat};
+    VkPhysicalDeviceClusterAccelerationStructureFeaturesNV clasFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV, &lssFeat};
+    VkPhysicalDevicePartitionedAccelerationStructureFeaturesNV ptlasFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_FEATURES_NV, &clasFeat};
+    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV serNvFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV, &ptlasFeat};
+    VkPhysicalDeviceRayQueryFeaturesKHR rqFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, &serNvFeat};
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, &rqFeat};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &rtFeat};
+    VkPhysicalDeviceVulkan12Features v12Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &asFeat};
+    VkPhysicalDeviceVulkan13Features v13Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &v12Feat};
+    VkPhysicalDeviceVulkan14Features v14Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, &v13Feat};
+    VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v14Feat};
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &feat2);
+
+    caps.hasLss = (lssFeat.linearSweptSpheres == VK_TRUE);
+    caps.hasSpheres = (lssFeat.spheres == VK_TRUE);
+    caps.hasClas = (clasFeat.clusterAccelerationStructure == VK_TRUE);
+    caps.hasPtlas = (ptlasFeat.partitionedAccelerationStructure == VK_TRUE);
+    caps.hasCoopVec = (coopVecFeat.cooperativeVector == VK_TRUE);
+    caps.hasCoopVecTraining = (coopVecFeat.cooperativeVectorTraining == VK_TRUE);
+    caps.hasSerNv = (serNvFeat.rayTracingInvocationReorder == VK_TRUE);
+    caps.hasUnifiedImageLayouts = (uilFeat.unifiedImageLayouts == VK_TRUE);
+    caps.hasOpticalFlow = (ofFeat.opticalFlow == VK_TRUE);
+
+    caps.rtProps = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+    caps.coopVecProps = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_NV, &caps.rtProps};
+    caps.clasProps = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_PROPERTIES_NV, &caps.coopVecProps};
+    caps.ptlasProps = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_PROPERTIES_NV, &caps.clasProps};
+    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &caps.ptlasProps};
+    vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+
+    // Check supported device extensions
+    uint32_t extCount = 0;
+    vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, nullptr);
+    std::vector<VkExtensionProperties> devExtProps(extCount);
+    vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, devExtProps.data());
+    auto hasDevExt = [&](const char* name) {
+        for (const auto& ep : devExtProps) {
+            if (std::strcmp(ep.extensionName, name) == 0) return true;
+        }
+        return false;
+    };
+
+    std::vector<const char*> devExts = {
+        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+        VK_KHR_PRESENT_ID_EXTENSION_NAME,
+        VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME,
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+    };
+    auto tryAddExt = [&](const char* name) {
+        if (hasDevExt(name)) {
+            devExts.push_back(name);
+            return true;
+        }
+        return false;
+    };
+    if (caps.hasLss || caps.hasSpheres) tryAddExt(VK_NV_RAY_TRACING_LINEAR_SWEPT_SPHERES_EXTENSION_NAME);
+    if (caps.hasClas) tryAddExt(VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+    if (caps.hasPtlas) tryAddExt(VK_NV_PARTITIONED_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+    if (caps.hasSerNv) tryAddExt(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+    if (caps.hasCoopVec) tryAddExt(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME);
+    tryAddExt(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+    if (tryAddExt(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) &&
+        tryAddExt(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME) &&
+        tryAddExt(VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME)) {
+        tryAddExt(VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME);
+        caps.hasAv1Encode = (av1EncFeat.videoEncodeAV1 == VK_TRUE);
+    }
+    if (caps.hasOpticalFlow) tryAddExt(VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
+    caps.hasLowLatency2 = tryAddExt(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+    caps.hasHdrMetadata = tryAddExt(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+
+    if (streamlineActive_) {
+        sl::Feature slReqs[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureDLSS_G, sl::kFeatureReflex};
+        for (sl::Feature feat : slReqs) {
+            sl::FeatureRequirements req{};
+            if (slGetFeatureRequirements(feat, req) == sl::Result::eOk) {
+                for (uint32_t ei = 0; ei < req.vkNumDeviceExtensions; ++ei) {
+                    const char* extName = req.vkDeviceExtensions[ei];
+                    if (extName && std::find_if(devExts.begin(), devExts.end(), [&](const char* e) {
+                            return std::strcmp(e, extName) == 0;
+                        }) == devExts.end()) {
+                        tryAddExt(extName);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Discover Queue Families (Graphics, Transfer, Compute, VideoEncode, OpticalFlow)
+    uint32_t qfCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &qfCount, nullptr);
+    std::vector<VkQueueFamilyProperties> qfs(qfCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &qfCount, qfs.data());
+
+    graphicsFamily = 0;
+    for (uint32_t i = 0; i < qfCount; ++i) {
+        if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+            graphicsFamily = i;
+            break;
+        }
+    }
+    for (uint32_t i = 0; i < qfCount; ++i) {
+        const auto fl = qfs[i].queueFlags;
+        if (i != graphicsFamily &&
+            transferFamily == UINT32_MAX &&
+            (fl & VK_QUEUE_TRANSFER_BIT) &&
+            !(fl & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_OPTICAL_FLOW_BIT_NV))) {
+            transferFamily = i;
+        } else if (i != graphicsFamily &&
+                   computeFamily == UINT32_MAX &&
+                   (fl & VK_QUEUE_COMPUTE_BIT) &&
+                   !(fl & VK_QUEUE_GRAPHICS_BIT)) {
+            computeFamily = i;
+        } else if (videoEncodeFamily == UINT32_MAX && (fl & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)) {
+            videoEncodeFamily = i;
+        } else if (opticalFlowFamily == UINT32_MAX && (fl & VK_QUEUE_OPTICAL_FLOW_BIT_NV)) {
+            opticalFlowFamily = i;
+        }
+    }
+
+    float qprio = 1.0f;
+    std::vector<VkDeviceQueueCreateInfo> qcis;
+    auto pushQueue = [&](uint32_t fam) {
+        if (fam == UINT32_MAX) return;
+        for (const auto& q : qcis) {
+            if (q.queueFamilyIndex == fam) return;
+        }
+        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qci.queueFamilyIndex = fam;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &qprio;
+        qcis.push_back(qci);
+    };
+    pushQueue(graphicsFamily);
+    pushQueue(transferFamily);
+    pushQueue(computeFamily);
+    pushQueue(videoEncodeFamily);
+    // Note: when Streamline interposer is active (DLSS-G), sl.interposer appends the exclusive optical-flow queue itself.
+    if (!streamlineActive_) {
+        pushQueue(opticalFlowFamily);
+    }
+
+    // Disable unsupported optional features explicitly before chaining
+    asFeat.accelerationStructureIndirectBuild = VK_FALSE;
+    asFeat.accelerationStructureHostCommands = VK_FALSE;
+    v12Feat.bufferDeviceAddress = VK_TRUE;
+    v13Feat.synchronization2 = VK_TRUE;
+    v13Feat.dynamicRendering = VK_TRUE;
+
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &feat2};
+    dci.queueCreateInfoCount = static_cast<uint32_t>(qcis.size());
+    dci.pQueueCreateInfos = qcis.data();
+    dci.enabledExtensionCount = static_cast<uint32_t>(devExts.size());
+    dci.ppEnabledExtensionNames = devExts.data();
+
+    if (vkCreateDevice(physicalDevice, &dci, nullptr, &device) != VK_SUCCESS) {
+        if (err) *err = "vkCreateDevice failed";
+        return false;
+    }
+    volkLoadDevice(device);
+
+    vkGetDeviceQueue(device, graphicsFamily, 0, &graphicsQueue);
+    transferQueue = (transferFamily != UINT32_MAX) ? [&]() { VkQueue q = VK_NULL_HANDLE; vkGetDeviceQueue(device, transferFamily, 0, &q); return q; }() : graphicsQueue;
+    computeQueue = (computeFamily != UINT32_MAX) ? [&]() { VkQueue q = VK_NULL_HANDLE; vkGetDeviceQueue(device, computeFamily, 0, &q); return q; }() : graphicsQueue;
+    if (videoEncodeFamily != UINT32_MAX) vkGetDeviceQueue(device, videoEncodeFamily, 0, &videoEncodeQueue);
+
+    // Check Streamline feature readiness
+    if (streamlineActive_) {
+        bool b = false;
+        caps.dlssLoaded = (slIsFeatureLoaded(sl::kFeatureDLSS, b) == sl::Result::eOk && b);
+        b = false;
+        caps.dlssRrLoaded = (slIsFeatureLoaded(sl::kFeatureDLSS_RR, b) == sl::Result::eOk && b);
+        b = false;
+        caps.dlssGLoaded = (slIsFeatureLoaded(sl::kFeatureDLSS_G, b) == sl::Result::eOk && b);
+        b = false;
+        caps.reflexLoaded = (slIsFeatureLoaded(sl::kFeatureReflex, b) == sl::Result::eOk && b);
+    }
+
+    // 5. Query explicit heap0 / heap1 memory types and initialize VMA
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        auto f = mp.memoryTypes[i].propertyFlags;
+        if (caps.memTypeDeviceLocal == UINT32_MAX && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            caps.memTypeDeviceLocal = i;
+        }
+        if (caps.memTypeHostUpload == UINT32_MAX && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+            caps.memTypeHostUpload = i;
+        }
+        if (caps.memTypeHostCached == UINT32_MAX && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+            caps.memTypeHostCached = i;
+        }
+    }
+
+    VmaVulkanFunctions vmaFns{};
+    vmaFns.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+    vmaFns.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+
+    VmaAllocatorCreateInfo aci{};
+    aci.physicalDevice = physicalDevice;
+    aci.device = device;
+    aci.instance = instance;
+    aci.vulkanApiVersion = VK_API_VERSION_1_4;
+    aci.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    if (hasDevExt(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME)) {
+        aci.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
+    }
+    aci.pVulkanFunctions = &vmaFns;
+
+    if (vmaCreateAllocator(&aci, &allocator) != VK_SUCCESS) {
+        if (err) *err = "vmaCreateAllocator failed";
+        return false;
+    }
+
+    // 6. Immediate command pool & fence for synchronous uploads/AS builds
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpci.queueFamilyIndex = graphicsFamily;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    vkCreateCommandPool(device, &cpci, nullptr, &immediatePool);
+
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cbai.commandPool = immediatePool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    vkAllocateCommandBuffers(device, &cbai, &immediateCmd);
+
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCreateFence(device, &fci, nullptr, &immediateFence);
+
+    if (!desc.headless) {
+        displayHdr_ = queryDisplayHdrInfo();
+        int fbW = 0, fbH = 0;
+        glfwGetFramebufferSize(window, &fbW, &fbH);
+        uint32_t swW = (fbW > 0) ? static_cast<uint32_t>(fbW) : desc.windowWidth;
+        uint32_t swH = (fbH > 0) ? static_cast<uint32_t>(fbH) : desc.windowHeight;
+        if (!createOrRecreateSwapchain(swW, swH, desc.preferHdr, desc.preferHdr10Pq)) {
+            if (err) *err = "createOrRecreateSwapchain failed";
+            return false;
+        }
+    }
+
+    initialized_ = true;
+    return true;
+}
+
+void VkContext::shutdown() {
+    if (!initialized_ && !device && !instance) return;
+    if (device) vkDeviceWaitIdle(device);
+
+    if (osHdrModified_) {
+        setWindowsHdrEnabled(initialOsHdrEnabled_);
+        osHdrModified_ = false;
+    }
+
+    destroySwapchain();
+
+    if (immediateFence) { vkDestroyFence(device, immediateFence, nullptr); immediateFence = VK_NULL_HANDLE; }
+    if (immediatePool) { vkDestroyCommandPool(device, immediatePool, nullptr); immediatePool = VK_NULL_HANDLE; }
+    if (allocator) { vmaDestroyAllocator(allocator); allocator = VK_NULL_HANDLE; }
+    if (streamlineActive_) { slShutdown(); streamlineActive_ = false; }
+    if (device) { vkDestroyDevice(device, nullptr); device = VK_NULL_HANDLE; }
+    if (surface && instance) { vkDestroySurfaceKHR(instance, surface, nullptr); surface = VK_NULL_HANDLE; }
+    if (debugMessenger_ && instance && vkDestroyDebugUtilsMessengerEXT) {
+        vkDestroyDebugUtilsMessengerEXT(instance, debugMessenger_, nullptr);
+        debugMessenger_ = VK_NULL_HANDLE;
+    }
+    if (instance) { vkDestroyInstance(instance, nullptr); instance = VK_NULL_HANDLE; }
+    if (window) { glfwDestroyWindow(window); window = nullptr; glfwTerminate(); }
+    initialized_ = false;
+}
+
+bool VkContext::createOrRecreateSwapchain(uint32_t width, uint32_t height, bool preferHdr, bool preferHdr10Pq) {
+    if (!surface || width == 0 || height == 0) return false;
+    vkDeviceWaitIdle(device);
+
+    VkSurfaceCapabilitiesKHR surfCaps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &surfCaps) != VK_SUCCESS) {
+        return false;
+    }
+
+    uint32_t fmtCount = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &fmtCount, nullptr);
+    if (fmtCount == 0) return false;
+    std::vector<VkSurfaceFormatKHR> fmts(fmtCount);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &fmtCount, fmts.data());
+
+    // Build candidate surface formats in strict preference order:
+    // - HDR on + !preferHdr10Pq: scRGB 16F -> HDR10 PQ 10-bit -> SDR 8-bit UNORM
+    // - HDR on + preferHdr10Pq:  HDR10 PQ 10-bit -> scRGB 16F -> SDR 8-bit UNORM
+    // - HDR off (preferHdr=false): strictly SDR B8G8R8A8_UNORM / R8G8B8A8_UNORM first!
+    std::vector<VkSurfaceFormatKHR> candidates;
+    auto pushUniqueFmt = [&](VkSurfaceFormatKHR f) {
+        for (const auto& c : candidates) {
+            if (c.format == f.format && c.colorSpace == f.colorSpace) return;
+        }
+        candidates.push_back(f);
+    };
+    auto pushMatching = [&](VkFormat fmt, VkColorSpaceKHR cs) {
+        for (const auto& f : fmts) {
+            if (f.format == fmt && f.colorSpace == cs) {
+                pushUniqueFmt(f);
+            }
+        }
+    };
+    if (preferHdr) {
+        if (preferHdr10Pq) {
+            pushMatching(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+            pushMatching(VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+        } else {
+            pushMatching(VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+            pushMatching(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+        }
+    }
+    pushMatching(VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+    pushMatching(VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+    for (const auto& f : fmts) {
+        if (f.format != VK_FORMAT_UNDEFINED) pushUniqueFmt(f);
+    }
+    if (candidates.empty()) return false;
+
+    uint32_t pmCount = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &pmCount, nullptr);
+    std::vector<VkPresentModeKHR> pms(pmCount);
+    if (pmCount > 0) vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &pmCount, pms.data());
+    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    for (auto pm : pms) {
+        if (pm == VK_PRESENT_MODE_MAILBOX_KHR) { presentMode = pm; break; }
+    }
+
+    VkExtent2D extent = surfCaps.currentExtent;
+    if (extent.width == UINT32_MAX || extent.width == 0 || extent.height == 0) {
+        extent.width = std::clamp(width, surfCaps.minImageExtent.width, surfCaps.maxImageExtent.width);
+        extent.height = std::clamp(height, surfCaps.minImageExtent.height, surfCaps.maxImageExtent.height);
+    }
+    if (extent.width == 0 || extent.height == 0) return false;
+
+    uint32_t imgCount = std::max(3u, surfCaps.minImageCount);
+    if (surfCaps.maxImageCount > 0) imgCount = std::min(imgCount, surfCaps.maxImageCount);
+
+    VkCompositeAlphaFlagBitsKHR compAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if ((surfCaps.supportedCompositeAlpha & compAlpha) == 0) {
+        VkCompositeAlphaFlagBitsKHR choices[] = {
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+        };
+        for (auto c : choices) {
+            if (surfCaps.supportedCompositeAlpha & c) { compAlpha = c; break; }
+        }
+    }
+
+    VkImageUsageFlags desiredUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (surfCaps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+        desiredUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    desiredUsage &= surfCaps.supportedUsageFlags;
+
+    VkSwapchainKHR oldSwp = swapchain;
+    VkSurfaceFormatKHR chosen{};
+    VkSwapchainKHR newSwp = VK_NULL_HANDLE;
+    VkResult lastRes = VK_ERROR_INITIALIZATION_FAILED;
+
+    for (const auto& cand : candidates) {
+        VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        sci.surface = surface;
+        sci.minImageCount = imgCount;
+        sci.imageFormat = cand.format;
+        sci.imageColorSpace = cand.colorSpace;
+        sci.imageExtent = extent;
+        sci.imageArrayLayers = 1;
+        sci.imageUsage = desiredUsage;
+        sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        sci.preTransform = surfCaps.currentTransform;
+        sci.compositeAlpha = compAlpha;
+        sci.presentMode = presentMode;
+        sci.clipped = VK_TRUE;
+        sci.oldSwapchain = oldSwp;
+
+        lastRes = vkCreateSwapchainKHR(device, &sci, nullptr, &newSwp);
+        if (lastRes == VK_SUCCESS && newSwp != VK_NULL_HANDLE) {
+            chosen = cand;
+            break;
+        }
+        std::fprintf(stderr, "vkCreateSwapchainKHR candidate fmt=%d cs=%d failed (VkResult=%d), trying fallback\n",
+            int(cand.format), int(cand.colorSpace), int(lastRes));
+        newSwp = VK_NULL_HANDLE;
+    }
+    if (lastRes != VK_SUCCESS || newSwp == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    if (oldSwp) {
+        for (auto iv : swapchainViews) vkDestroyImageView(device, iv, nullptr);
+        swapchainViews.clear();
+        vkDestroySwapchainKHR(device, oldSwp, nullptr);
+    }
+    swapchain = newSwp;
+    swapchainFormat = chosen.format;
+    swapchainColorSpace = chosen.colorSpace;
+    swapchainExtent = extent;
+
+    uint32_t actualCount = 0;
+    vkGetSwapchainImagesKHR(device, swapchain, &actualCount, nullptr);
+    swapchainImages.resize(actualCount);
+    vkGetSwapchainImagesKHR(device, swapchain, &actualCount, swapchainImages.data());
+
+    swapchainViews.resize(actualCount);
+    for (uint32_t i = 0; i < actualCount; ++i) {
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = swapchainImages[i];
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = swapchainFormat;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCreateImageView(device, &ivci, nullptr, &swapchainViews[i]);
+    }
+    return true;
+}
+
+void VkContext::destroySwapchain() {
+    for (auto iv : swapchainViews) vkDestroyImageView(device, iv, nullptr);
+    swapchainViews.clear();
+    swapchainImages.clear();
+    if (swapchain && device) {
+        vkDestroySwapchainKHR(device, swapchain, nullptr);
+        swapchain = VK_NULL_HANDLE;
+    }
+}
+
+bool VkContext::setFullscreen(bool enable) {
+    if (!window) return false;
+    if (enable == fullscreen_) return true;
+    if (device) vkDeviceWaitIdle(device);
+
+    if (enable) {
+        glfwGetWindowPos(window, &windowedX_, &windowedY_);
+        glfwGetWindowSize(window, &windowedW_, &windowedH_);
+        GLFWmonitor* mon = findBestMonitorForWindow(window);
+        const GLFWvidmode* vm = mon ? glfwGetVideoMode(mon) : nullptr;
+        if (!mon || !vm) return false;
+        glfwSetWindowMonitor(window, mon, 0, 0, vm->width, vm->height, vm->refreshRate);
+        fullscreen_ = true;
+    } else {
+        int restoreW = std::max(320, windowedW_);
+        int restoreH = std::max(240, windowedH_);
+        glfwSetWindowMonitor(window, nullptr, windowedX_, windowedY_, restoreW, restoreH, GLFW_DONT_CARE);
+        fullscreen_ = false;
+    }
+    return true;
+}
+
+namespace {
+
+#if defined(NTDDI_WIN11_GA) && (NTDDI_VERSION >= NTDDI_WIN11_GA)
+using RnlAdvColorInfo2 = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2;
+using RnlSetHdrState = DISPLAYCONFIG_SET_HDR_STATE;
+#else
+struct RnlAdvColorInfo2 {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    union {
+        struct {
+            UINT32 advancedColorSupported : 1;
+            UINT32 advancedColorActive : 1;
+            UINT32 reserved1 : 1;
+            UINT32 advancedColorLimitedByPolicy : 1;
+            UINT32 highDynamicRangeSupported : 1;
+            UINT32 highDynamicRangeUserEnabled : 1;
+            UINT32 wideColorSupported : 1;
+            UINT32 wideColorUserEnabled : 1;
+            UINT32 reserved : 24;
+        };
+        UINT32 value;
+    };
+    DISPLAYCONFIG_COLOR_ENCODING colorEncoding;
+    UINT32 bitsPerColorChannel;
+    UINT32 activeColorMode;
+};
+struct RnlSetHdrState {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    union {
+        struct {
+            UINT32 enableHdr : 1;
+            UINT32 reserved : 31;
+        };
+        UINT32 value;
+    };
+};
+#endif
+
+bool findMonitorDisplayConfigTarget(HMONITOR hmon, const WCHAR* gdiDeviceName, LUID& outAdapterId, UINT32& outTargetId) {
+    UINT32 numPaths = 0, numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+        return false;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    for (UINT32 i = 0; i < numPaths; ++i) {
+        const auto& path = paths[i];
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = path.sourceInfo.adapterId;
+        srcName.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS) {
+            if (_wcsicmp(srcName.viewGdiDeviceName, gdiDeviceName) == 0) {
+                outAdapterId = path.targetInfo.adapterId;
+                outTargetId = path.targetInfo.id;
+                return true;
+            }
+        }
+    }
+    (void)hmon;
+    return false;
+}
+
+} // namespace
+
+DisplayHdrInfo VkContext::querySystemDisplayHdrInfo(void* hwndOpt) {
+    DisplayHdrInfo info{};
+    HWND hwnd = static_cast<HWND>(hwndOpt);
+    HMONITOR hmon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                         : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hmon || !GetMonitorInfoW(hmon, &mi)) {
+        return info;
+    }
+
+    LUID adapterId{};
+    UINT32 targetId = 0;
+    if (findMonitorDisplayConfigTarget(hmon, mi.szDevice, adapterId, targetId)) {
+        RnlAdvColorInfo2 info2{};
+        info2.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(15); // GET_ADVANCED_COLOR_INFO_2
+        info2.header.size = sizeof(info2);
+        info2.header.adapterId = adapterId;
+        info2.header.id = targetId;
+        if (DisplayConfigGetDeviceInfo(&info2.header) == ERROR_SUCCESS) {
+            info.osHdrSupported = (info2.highDynamicRangeSupported != 0) ||
+                                  (info2.advancedColorSupported != 0 && info2.advancedColorLimitedByPolicy == 0);
+            info.osHdrEnabled = (info2.highDynamicRangeUserEnabled != 0) || (info2.activeColorMode == 2u);
+            info.osWcgEnabled = (info2.wideColorUserEnabled != 0) || (info2.activeColorMode == 1u);
+        } else {
+            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO info1{};
+            info1.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            info1.header.size = sizeof(info1);
+            info1.header.adapterId = adapterId;
+            info1.header.id = targetId;
+            if (DisplayConfigGetDeviceInfo(&info1.header) == ERROR_SUCCESS) {
+                info.osHdrSupported = (info1.advancedColorSupported != 0) && (info1.advancedColorForceDisabled == 0);
+                info.osHdrEnabled = (info1.advancedColorEnabled != 0);
+                info.osWcgEnabled = (info1.wideColorEnforced != 0);
+            }
+        }
+
+        DISPLAYCONFIG_SDR_WHITE_LEVEL whiteLvl{};
+        whiteLvl.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        whiteLvl.header.size = sizeof(whiteLvl);
+        whiteLvl.header.adapterId = adapterId;
+        whiteLvl.header.id = targetId;
+        if (DisplayConfigGetDeviceInfo(&whiteLvl.header) == ERROR_SUCCESS && whiteLvl.SDRWhiteLevel >= 1000) {
+            info.sdrWhiteNits = std::clamp((static_cast<float>(whiteLvl.SDRWhiteLevel) / 1000.0f) * 80.0f, 80.0f, 600.0f);
+        }
+    }
+
+    IDXGIFactory1* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT ai = 0; factory->EnumAdapters1(ai, &adapter) != DXGI_ERROR_NOT_FOUND; ++ai) {
+            IDXGIOutput* out = nullptr;
+            bool matched = false;
+            for (UINT oi = 0; adapter->EnumOutputs(oi, &out) != DXGI_ERROR_NOT_FOUND; ++oi) {
+                DXGI_OUTPUT_DESC od{};
+                if (SUCCEEDED(out->GetDesc(&od)) && (od.Monitor == hmon || _wcsicmp(od.DeviceName, mi.szDevice) == 0)) {
+                    IDXGIOutput6* out6 = nullptr;
+                    if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void**>(&out6))) && out6) {
+                        DXGI_OUTPUT_DESC1 od1{};
+                        if (SUCCEEDED(out6->GetDesc1(&od1))) {
+                            if (od1.MinLuminance >= 0.0f && od1.MinLuminance < 10.0f) info.minLuminance = od1.MinLuminance;
+                            if (od1.MaxLuminance > 50.0f) info.maxLuminance = od1.MaxLuminance;
+                            if (od1.MaxFullFrameLuminance > 50.0f) info.maxFullFrameLuminance = od1.MaxFullFrameLuminance;
+                            if (od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                                od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+                                info.osHdrEnabled = true;
+                            }
+                        }
+                        out6->Release();
+                    }
+                    matched = true;
+                    out->Release();
+                    break;
+                }
+                out->Release();
+            }
+            adapter->Release();
+            if (matched) break;
+        }
+        factory->Release();
+    }
+    return info;
+}
+
+DisplayHdrInfo VkContext::queryDisplayHdrInfo() const {
+    void* hwnd = window ? static_cast<void*>(glfwGetWin32Window(window)) : nullptr;
+    return querySystemDisplayHdrInfo(hwnd);
+}
+
+bool VkContext::setWindowsHdrEnabled(bool enable) {
+    HWND hwnd = window ? glfwGetWin32Window(window) : nullptr;
+    HMONITOR hmon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                         : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hmon || !GetMonitorInfoW(hmon, &mi)) {
+        return false;
+    }
+
+    DisplayHdrInfo before = queryDisplayHdrInfo();
+    if (!osHdrModified_) {
+        initialOsHdrEnabled_ = before.osHdrEnabled;
+    }
+    if (before.osHdrEnabled == enable) {
+        displayHdr_ = before;
+        return true;
+    }
+
+    LUID adapterId{};
+    UINT32 targetId = 0;
+    if (!findMonitorDisplayConfigTarget(hmon, mi.szDevice, adapterId, targetId)) {
+        return false;
+    }
+
+    bool ok = false;
+    RnlSetHdrState hdrState{};
+    hdrState.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(16); // SET_HDR_STATE
+    hdrState.header.size = sizeof(hdrState);
+    hdrState.header.adapterId = adapterId;
+    hdrState.header.id = targetId;
+    hdrState.enableHdr = enable ? 1u : 0u;
+    if (DisplayConfigSetDeviceInfo(&hdrState.header) == ERROR_SUCCESS) {
+        ok = true;
+    } else {
+        DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE advState{};
+        advState.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+        advState.header.size = sizeof(advState);
+        advState.header.adapterId = adapterId;
+        advState.header.id = targetId;
+        advState.enableAdvancedColor = enable ? 1u : 0u;
+        ok = (DisplayConfigSetDeviceInfo(&advState.header) == ERROR_SUCCESS);
+    }
+
+    if (ok) {
+        osHdrModified_ = true;
+        Sleep(120);
+        displayHdr_ = queryDisplayHdrInfo();
+    }
+    return ok;
+}
+
+void VkContext::applyHdrMetadata(float maxNits, float paperWhiteNits) {
+    if (!caps.hasHdrMetadata || !vkSetHdrMetadataEXT || !swapchain || !hdrSwapchainActive()) {
+        return;
+    }
+    VkHdrMetadataEXT meta{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+    if (swapchainColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        // Rec.2020 primaries
+        meta.displayPrimaryRed = {0.708f, 0.292f};
+        meta.displayPrimaryGreen = {0.170f, 0.797f};
+        meta.displayPrimaryBlue = {0.131f, 0.046f};
+    } else {
+        // scRGB / sRGB / Rec.709 primaries
+        meta.displayPrimaryRed = {0.640f, 0.330f};
+        meta.displayPrimaryGreen = {0.300f, 0.600f};
+        meta.displayPrimaryBlue = {0.150f, 0.060f};
+    }
+    meta.whitePoint = {0.3127f, 0.3290f};
+    meta.maxLuminance = std::clamp(maxNits, 100.0f, 10000.0f);
+    meta.minLuminance = std::clamp(displayHdr_.minLuminance, 0.0001f, 5.0f);
+    meta.maxContentLightLevel = meta.maxLuminance;
+    meta.maxFrameAverageLightLevel = std::min(meta.maxLuminance, std::max(paperWhiteNits, displayHdr_.maxFullFrameLuminance));
+    vkSetHdrMetadataEXT(device, 1, &swapchain, &meta);
+}
+
+AllocatedBuffer VkContext::createBuffer(
+    VkDeviceSize size,
+    VkBufferUsageFlags usage,
+    VmaMemoryUsage memUsage,
+    VmaAllocationCreateFlags flags,
+    bool hostCached,
+    VkDeviceSize minAlignment) const
+{
+    AllocatedBuffer out{};
+    out.size = size;
+
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = memUsage;
+    aci.flags = flags;
+    if (hostCached && caps.memTypeHostCached != UINT32_MAX) {
+        aci.memoryTypeBits = (1u << caps.memTypeHostCached);
+    }
+
+    VkResult vr = VK_SUCCESS;
+    if (minAlignment > 0) {
+        vr = vmaCreateBufferWithAlignment(allocator, &bci, &aci, minAlignment, &out.buffer, &out.allocation, &out.allocInfo);
+    } else {
+        vr = vmaCreateBuffer(allocator, &bci, &aci, &out.buffer, &out.allocation, &out.allocInfo);
+    }
+    if (vr != VK_SUCCESS) return {};
+
+    if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
+        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        bdai.buffer = out.buffer;
+        out.deviceAddress = vkGetBufferDeviceAddress(device, &bdai);
+    }
+    return out;
+}
+
+void VkContext::destroyBuffer(AllocatedBuffer& buf) const {
+    if (buf.buffer && allocator) {
+        vmaDestroyBuffer(allocator, buf.buffer, buf.allocation);
+    }
+    buf = {};
+}
+
+AllocatedImage VkContext::createImage(
+    uint32_t width,
+    uint32_t height,
+    VkFormat format,
+    VkImageUsageFlags usage,
+    uint32_t mipLevels,
+    VkImageAspectFlags aspect) const
+{
+    AllocatedImage out{};
+    out.width = width;
+    out.height = height;
+    out.format = format;
+    out.usage = usage;
+    out.mipLevels = mipLevels;
+
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = mipLevels;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(allocator, &ici, &aci, &out.image, &out.allocation, &out.allocInfo) != VK_SUCCESS) {
+        return {};
+    }
+
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ivci.image = out.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = format;
+    ivci.subresourceRange = {aspect, 0, mipLevels, 0, 1};
+    vkCreateImageView(device, &ivci, nullptr, &out.view);
+    return out;
+}
+
+void VkContext::destroyImage(AllocatedImage& img) const {
+    if (img.view && device) vkDestroyImageView(device, img.view, nullptr);
+    if (img.image && allocator) vmaDestroyImage(allocator, img.image, img.allocation);
+    img = {};
+}
+
+void VkContext::immediateSubmit(const std::function<void(VkCommandBuffer cmd)>& fn) const {
+    vkResetFences(device, 1, &immediateFence);
+    vkResetCommandBuffer(immediateCmd, 0);
+
+    VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(immediateCmd, &cbbi);
+    fn(immediateCmd);
+    vkEndCommandBuffer(immediateCmd);
+
+    VkCommandBufferSubmitInfo cbsi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cbsi.commandBuffer = immediateCmd;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.commandBufferInfoCount = 1;
+    si.pCommandBufferInfos = &cbsi;
+    vkQueueSubmit2(graphicsQueue, 1, &si, immediateFence);
+    vkWaitForFences(device, 1, &immediateFence, VK_TRUE, UINT64_MAX);
+}
+
+void VkContext::uploadBufferData(AllocatedBuffer& dst, const void* data, VkDeviceSize size) const {
+    AllocatedBuffer stg = createBuffer(
+        size,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+    std::memcpy(stg.allocInfo.pMappedData, data, static_cast<size_t>(size));
+    immediateSubmit([&](VkCommandBuffer cmd) {
+        VkBufferCopy copy{0, 0, size};
+        vkCmdCopyBuffer(cmd, stg.buffer, dst.buffer, 1, &copy);
+    });
+    destroyBuffer(stg);
+}
+
+void VkContext::uploadImageData(
+    AllocatedImage& dst,
+    const void* pixels,
+    VkDeviceSize byteSize,
+    bool generateMips) const
+{
+    AllocatedBuffer stg = createBuffer(
+        byteSize,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+    std::memcpy(stg.allocInfo.pMappedData, pixels, static_cast<size_t>(byteSize));
+
+    immediateSubmit([&](VkCommandBuffer cmd) {
+        cmdTransitionGeneral(cmd, dst.image, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {dst.width, dst.height, 1};
+        vkCmdCopyBufferToImage(cmd, stg.buffer, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+
+        if (generateMips && dst.mipLevels > 1) {
+            int32_t mipW = static_cast<int32_t>(dst.width);
+            int32_t mipH = static_cast<int32_t>(dst.height);
+            for (uint32_t i = 1; i < dst.mipLevels; ++i) {
+                cmdTransitionGeneral(cmd, dst.image, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, i - 1, 1);
+
+                VkImageBlit blit{};
+                blit.srcOffsets[1] = {mipW, mipH, 1};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1};
+                int32_t nextW = std::max(1, mipW / 2);
+                int32_t nextH = std::max(1, mipH / 2);
+                blit.dstOffsets[1] = {nextW, nextH, 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+                vkCmdBlitImage(cmd, dst.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+                mipW = nextW;
+                mipH = nextH;
+            }
+        }
+
+        cmdTransitionGeneral(cmd, dst.image, VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    });
+    destroyBuffer(stg);
+}
+
+void VkContext::readbackImageData(const AllocatedImage& src, void* outPixels, VkDeviceSize byteSize) const {
+    AllocatedBuffer stg = createBuffer(
+        byteSize,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        true);
+    immediateSubmit([&](VkCommandBuffer cmd) {
+        cmdTransitionGeneral(cmd, src.image, VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {src.width, src.height, 1};
+        vkCmdCopyImageToBuffer(cmd, src.image, VK_IMAGE_LAYOUT_GENERAL, stg.buffer, 1, &region);
+    });
+    vmaInvalidateAllocation(allocator, stg.allocation, 0, byteSize);
+    std::memcpy(outPixels, stg.allocInfo.pMappedData, static_cast<size_t>(byteSize));
+    destroyBuffer(stg);
+}
+
+void VkContext::cmdTransitionGeneral(
+    VkCommandBuffer cmd,
+    VkImage image,
+    VkImageLayout oldLayout,
+    VkPipelineStageFlags2 srcStage,
+    VkAccessFlags2 srcAccess,
+    VkPipelineStageFlags2 dstStage,
+    VkAccessFlags2 dstAccess,
+    uint32_t baseMip,
+    uint32_t levelCount)
+{
+    VkImageMemoryBarrier2 imb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    imb.srcStageMask = srcStage;
+    imb.srcAccessMask = srcAccess;
+    imb.dstStageMask = dstStage;
+    imb.dstAccessMask = dstAccess;
+    imb.oldLayout = oldLayout;
+    imb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imb.image = image;
+    imb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, baseMip, levelCount, 0, 1};
+
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.imageMemoryBarrierCount = 1;
+    di.pImageMemoryBarriers = &imb;
+    vkCmdPipelineBarrier2(cmd, &di);
+}
+
+} // namespace rnl

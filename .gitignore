@@ -1,0 +1,28 @@
+# Build outputs and IDE/vcpkg caches
+build/
+out/
+.vs/
+.vscode/
+vcpkg_installed/
+imgui.ini
+*.user
+*.log
+*.tmp
+
+# Local renders & encoded videos
+*.png
+*.hdr
+*.mkv
+*.mp4
+
+# Original "Rendering with Natural Light" (RNL) assets & references
+# Fetched from https://www.pauldebevec.com/RNL/Source/ via scripts/setup_deps.ps1
+rnl_source.tgz
+rnl_source/
+rnl_reference/
+
+# External prebuilt / nested SDK repositories (fetched via scripts/setup_deps.ps1)
+# Track only our Volk-adapted imgui_impl_vulkan.cpp under third_party/
+third_party/*
+!third_party/imgui_backends/
+!third_party/imgui_backends/imgui_impl_vulkan.cpp

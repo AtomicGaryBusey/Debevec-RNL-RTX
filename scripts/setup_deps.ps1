@@ -1,0 +1,86 @@
+<#
+.SYNOPSIS
+    Fetches upstream Rendering with Natural Light (RNL) scene assets from Paul E. Debevec's
+    website and clones/verifies required external SDKs in third_party/.
+#>
+[CmdletBinding()]
+param(
+    [switch]$IncludeReferenceImages
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $RepoRoot
+
+Write-Host "=== Rendering with Natural Light (RNL) - RTX Setup ===" -ForegroundColor Cyan
+
+# 1. Fetch original RNL scene files directly from Paul E. Debevec's official site
+$RnlSourceDir = Join-Path $RepoRoot "rnl_source"
+$RnlArchive = Join-Path $RepoRoot "rnl_source.tgz"
+if (-not (Test-Path (Join-Path $RnlSourceDir "rnl_scene.rad"))) {
+    Write-Host "Downloading RNL source files from https://www.pauldebevec.com/RNL/Source/rnl_source.tgz ..."
+    Invoke-WebRequest -Uri "https://www.pauldebevec.com/RNL/Source/rnl_source.tgz" -OutFile $RnlArchive
+    New-Item -ItemType Directory -Force -Path $RnlSourceDir | Out-Null
+    tar -xzf $RnlArchive -C $RnlSourceDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to extract rnl_source.tgz" }
+    Write-Host "Extracted original RNL source files to rnl_source/" -ForegroundColor Green
+} else {
+    Write-Host "[OK] rnl_source/ already present." -ForegroundColor Green
+}
+
+if ($IncludeReferenceImages) {
+    $RnlRefDir = Join-Path $RepoRoot "rnl_reference"
+    New-Item -ItemType Directory -Force -Path $RnlRefDir | Out-Null
+    $RefFiles = @("index.html", "step5.gif", "step6.gif", "step7.jpg", "step8a.jpg", "step8b.jpg", "step8c.jpg", "step8d.jpg", "step8e.jpg")
+    foreach ($f in $RefFiles) {
+        $dst = Join-Path $RnlRefDir $f
+        if (-not (Test-Path $dst)) {
+            Write-Host "Downloading reference $f ..."
+            Invoke-WebRequest -Uri "https://www.pauldebevec.com/RNL/Source/$f" -OutFile $dst
+        }
+    }
+    Write-Host "[OK] rnl_reference/ ready." -ForegroundColor Green
+}
+
+# 2. Clone NVIDIA RTXNS (pinned commit used for Cooperative Vector NRC Slang shaders)
+$RtxnsDir = Join-Path $RepoRoot "third_party\rtxns"
+$RtxnsCommit = "cf17371cd6bf5bfa90f825f95549489ad4e3d141"
+if (-not (Test-Path (Join-Path $RtxnsDir "src\NeuralShading_Shaders"))) {
+    Write-Host "Cloning NVIDIA-RTX/RTXNS into third_party/rtxns ..."
+    New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "third_party") | Out-Null
+    git clone https://github.com/NVIDIA-RTX/RTXNS.git $RtxnsDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to clone NVIDIA-RTX/RTXNS" }
+    git -C $RtxnsDir checkout $RtxnsCommit
+    if ($LASTEXITCODE -ne 0) { throw "Failed to checkout RTXNS commit $RtxnsCommit" }
+    Write-Host "[OK] NVIDIA RTXNS cloned at $RtxnsCommit." -ForegroundColor Green
+} else {
+    Write-Host "[OK] third_party/rtxns/ already present." -ForegroundColor Green
+}
+
+# 3. Verify prebuilt external toolchains / SDKs
+$Checks = @(
+    @{ Name = "Shader Slang ARM64 (third_party/slang)"; Path = "third_party\slang\bin\slangc.exe"; Url = "https://github.com/shader-slang/slang/releases (v2026.24.1 Windows aarch64)" },
+    @{ Name = "NVIDIA Streamline ARM64 (third_party/streamline)"; Path = "third_party\streamline\lib\arm64\sl.interposer.lib"; Url = "https://github.com/NVIDIA-RTX/Streamline (v2.14+ Windows ARM64)" },
+    @{ Name = "LunarG Vulkan SDK ARM64"; Path = "C:\VulkanSDK\1.4.370.0\Bin\spirv-val.exe"; Url = "https://vulkan.lunarg.com/sdk/home (1.4.370.0+)" },
+    @{ Name = "FFmpeg ARM64"; Path = "C:\tools\ffmpeg\lib\avformat.lib"; Url = "https://www.gyan.dev/ffmpeg/builds/ or custom ARM64 LGPL/GPL dev package at C:\tools\ffmpeg" }
+)
+
+$Missing = 0
+foreach ($c in $Checks) {
+    $p = if ([System.IO.Path]::IsPathRooted($c.Path)) { $c.Path } else { Join-Path $RepoRoot $c.Path }
+    if (Test-Path $p) {
+        Write-Host "[OK] $($c.Name)" -ForegroundColor Green
+    } else {
+        Write-Warning "Missing $($c.Name) at '$p'. Install/extract from: $($c.Url)"
+        $Missing++
+    }
+}
+
+if ($Missing -gt 0) {
+    Write-Host "`nNote: You can override VULKAN_SDK_DIR, FFMPEG_ROOT, STREAMLINE_ROOT, and SLANG_ROOT via CMake cache variables." -ForegroundColor Yellow
+} else {
+    Write-Host "`nAll dependencies verified! Configure & build via Visual Studio ARM64 prompt:" -ForegroundColor Cyan
+    Write-Host '  cmake --preset arm64-release'
+    Write-Host '  cmake --build build/arm64-release --parallel'
+    Write-Host '  ctest --test-dir build/arm64-release --output-on-failure'
+}
