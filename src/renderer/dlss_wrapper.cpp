@@ -6,6 +6,7 @@
 #include <sl_dlss.h>
 #include <sl_dlss_d.h>
 #include <sl_dlss_g.h>
+#include <sl_deepdvc.h>
 #include <sl_matrix_helpers.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
@@ -107,8 +108,10 @@ bool DlssWrapper::init(const VkContext& ctx) {
     streamlineActive_ = ctx.caps.streamlineLoaded;
     dlssAvailable_ = ctx.caps.dlssLoaded;
     dlssRrAvailable_ = ctx.caps.dlssRrLoaded;
-    dlssGAvailable_ = ctx.caps.dlssGLoaded;
+    dlssGAvailable_ = ctx.caps.dlssGSupported;
     reflexAvailable_ = ctx.caps.reflexLoaded;
+    deepDvcAvailable_ = ctx.caps.deepDvcLoaded;
+    dlssGMaxFramesToGen_ = std::max(1u, ctx.caps.dlssGMaxFramesToGen);
     currentToken_ = nullptr;
     lastReflexMode_ = 0xFFFFFFFFu;
     return streamlineActive_;
@@ -117,6 +120,7 @@ bool DlssWrapper::init(const VkContext& ctx) {
 void DlssWrapper::shutdown() {
     if (streamlineActive_) {
         sl::ViewportHandle vp(viewportId_);
+        if (deepDvcAvailable_) slFreeResources(sl::kFeatureDeepDVC, vp);
         if (dlssRrAvailable_) slFreeResources(sl::kFeatureDLSS_RR, vp);
         if (dlssAvailable_) slFreeResources(sl::kFeatureDLSS, vp);
         if (dlssGAvailable_) slFreeResources(sl::kFeatureDLSS_G, vp);
@@ -481,30 +485,127 @@ bool DlssWrapper::evaluateDlssSr(
     return slEvaluateFeature(sl::kFeatureDLSS, *currentToken_, inputs, 1, cmd) == sl::Result::eOk;
 }
 
-void DlssWrapper::updateDlssG(
-    bool enable,
-    uint32_t numFramesToGen,
+bool DlssWrapper::updateDlssG(const DlssGConfig& cfg) {
+    if (!streamlineActive_ || !dlssGAvailable_) return false;
+    bool loaded = false;
+    if (slIsFeatureLoaded(sl::kFeatureDLSS_G, loaded) != sl::Result::eOk || !loaded) {
+        return false;
+    }
+
+    sl::ViewportHandle vp(viewportId_);
+    sl::DLSSGState state{};
+    if (slDLSSGGetState(vp, state, nullptr) == sl::Result::eOk) {
+        if (state.numFramesToGenerateMax > 0) {
+            dlssGMaxFramesToGen_ = state.numFramesToGenerateMax;
+        }
+        if (state.minWidthOrHeight > 0) {
+            dlssGMinDim_ = state.minWidthOrHeight;
+        }
+        dlssGLastStatus_ = static_cast<uint32_t>(state.status);
+    }
+
+    const bool resOk = (cfg.swapW >= dlssGMinDim_ && cfg.swapH >= dlssGMinDim_);
+    sl::DLSSGOptions opts{};
+    opts.mode = (cfg.enable && resOk) ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+    opts.numFramesToGenerate = std::clamp(cfg.numFramesToGen, 1u, std::max(1u, dlssGMaxFramesToGen_));
+    opts.numBackBuffers = cfg.backBufferCount;
+    opts.colorWidth = cfg.swapW;
+    opts.colorHeight = cfg.swapH;
+    opts.mvecDepthWidth = (cfg.renderW > 0) ? cfg.renderW : cfg.swapW;
+    opts.mvecDepthHeight = (cfg.renderH > 0) ? cfg.renderH : cfg.swapH;
+    opts.colorBufferFormat = cfg.swapFmt;
+    opts.mvecBufferFormat = cfg.mvecFmt;
+    opts.depthBufferFormat = cfg.depthFmt;
+    opts.hudLessBufferFormat = cfg.hudLessFmt;
+    opts.uiBufferFormat = cfg.uiFmt;
+    opts.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
+    opts.enableUserInterfaceRecomposition = (cfg.enableUiRecomp && cfg.uiFmt != 0) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    if (slDLSSGSetOptions(vp, opts) != sl::Result::eOk) {
+        return false;
+    }
+    if (slDLSSGGetState(vp, state, &opts) == sl::Result::eOk) {
+        dlssGLastStatus_ = static_cast<uint32_t>(state.status);
+        return (state.status == sl::DLSSGStatus::eOk) && resOk && cfg.enable;
+    }
+    return resOk && cfg.enable;
+}
+
+bool DlssWrapper::tagDlssGBuffers(
+    VkCommandBuffer cmd,
+    uint32_t renderW,
+    uint32_t renderH,
     uint32_t swapW,
     uint32_t swapH,
-    uint32_t backBufferCount,
-    uint32_t swapFmt,
-    uint32_t mvecFmt,
-    uint32_t depthFmt)
+    const AllocatedImage& mvec,
+    const AllocatedImage& ndcDepth,
+    const AllocatedImage& hudLessColor,
+    const AllocatedImage* uiColorAlpha)
 {
-    if (!streamlineActive_ || !dlssGAvailable_) return;
+    if (!streamlineActive_ || !dlssGAvailable_ || !currentToken_) return false;
     sl::ViewportHandle vp(viewportId_);
-    sl::DLSSGOptions opts{};
-    opts.mode = enable ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-    opts.numFramesToGenerate = std::clamp(numFramesToGen, 1u, 3u);
-    opts.numBackBuffers = backBufferCount;
-    opts.colorWidth = swapW;
-    opts.colorHeight = swapH;
-    opts.mvecDepthWidth = swapW;
-    opts.mvecDepthHeight = swapH;
-    opts.colorBufferFormat = swapFmt;
-    opts.mvecBufferFormat = mvecFmt;
-    opts.depthBufferFormat = depthFmt;
-    slDLSSGSetOptions(vp, opts);
+    sl::Extent renderExt{0, 0, renderW, renderH};
+    sl::Extent swapExt{0, 0, swapW, swapH};
+
+    sl::Resource rMvec = makeSlTextureResource(mvec);
+    sl::Resource rDepth = makeSlTextureResource(ndcDepth);
+    sl::Resource rHudless = makeSlTextureResource(hudLessColor);
+    sl::Resource rUi{};
+
+    std::vector<sl::ResourceTag> tags = {
+        {&rMvec,    sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &renderExt},
+        {&rDepth,   sl::kBufferTypeDepth,         sl::ResourceLifecycle::eValidUntilPresent, &renderExt},
+        {&rHudless, sl::kBufferTypeHUDLessColor,  sl::ResourceLifecycle::eValidUntilPresent, &swapExt},
+    };
+    if (uiColorAlpha && uiColorAlpha->image != VK_NULL_HANDLE) {
+        rUi = makeSlTextureResource(*uiColorAlpha);
+        tags.emplace_back(&rUi, sl::kBufferTypeUIColorAndAlpha, sl::ResourceLifecycle::eValidUntilPresent, &swapExt);
+    }
+    return slSetTagForFrame(*currentToken_, vp, tags.data(), static_cast<uint32_t>(tags.size()), cmd) == sl::Result::eOk;
+}
+
+void DlssWrapper::freeDlssGResources() {
+    if (streamlineActive_ && dlssGAvailable_) {
+        sl::ViewportHandle vp(viewportId_);
+        slFreeResources(sl::kFeatureDLSS_G, vp);
+    }
+}
+
+bool DlssWrapper::evaluateDeepDVC(
+    VkCommandBuffer cmd,
+    uint32_t width,
+    uint32_t height,
+    const AllocatedImage& sdrColorInOut,
+    float intensity,
+    float saturationBoost)
+{
+    if (!streamlineActive_ || !deepDvcAvailable_ || !currentToken_) return false;
+    if (!sdrColorInOut.image) return false;
+
+    sl::ViewportHandle vp(viewportId_);
+    sl::Extent ext{0, 0, width, height};
+    sl::Resource rOut = makeSlTextureResource(sdrColorInOut);
+    sl::ResourceTag tag{&rOut, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eOnlyValidNow, &ext};
+    if (slSetTagForFrame(*currentToken_, vp, &tag, 1, cmd) != sl::Result::eOk) {
+        return false;
+    }
+
+    sl::DeepDVCOptions opts{};
+    opts.mode = sl::DeepDVCMode::eOn;
+    opts.intensity = std::clamp(intensity, 0.0f, 1.0f);
+    opts.saturationBoost = std::clamp(saturationBoost, 0.0f, 1.0f);
+    if (slDeepDVCSetOptions(vp, opts) != sl::Result::eOk) {
+        return false;
+    }
+
+    const sl::BaseStructure* inputs[] = {&vp};
+    return slEvaluateFeature(sl::kFeatureDeepDVC, *currentToken_, inputs, 1, cmd) == sl::Result::eOk;
+}
+
+void DlssWrapper::freeDeepDVCResources() {
+    if (streamlineActive_ && deepDvcAvailable_) {
+        sl::ViewportHandle vp(viewportId_);
+        slFreeResources(sl::kFeatureDeepDVC, vp);
+    }
 }
 
 ReflexTelemetry DlssWrapper::queryReflexTelemetry() const {

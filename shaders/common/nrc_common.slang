@@ -121,3 +121,43 @@ float3 evalNrcRadiance(
     float3 rad = float3(float(y[0]), float(y[1]), float(y[2]));
     return all(isfinite(rad)) ? clamp(rad, float3(0.0f, 0.0f, 0.0f), float3(32.0f, 32.0f, 32.0f)) : float3(0.0f, 0.0f, 0.0f);
 }
+
+// Blackwell hardware FP8 (FloatE4M3) Cooperative Vector inference path
+float3 evalNrcRadianceFp8(
+    ByteAddressBuffer inferWeightsFp8Buf,
+    uint weightOffsets[3],
+    uint biasOffsets[3],
+    float3 worldPos,
+    float3 normal,
+    float3 viewDir,
+    float3 diffAlbedo,
+    float3 specAlbedo,
+    float roughness,
+    float specFlag)
+{
+    var x = encodeNrcInput(worldPos, normal, viewDir, diffAlbedo, specAlbedo, roughness, specFlag);
+
+    var h0 = coopVecMatMulAdd<half, kNrcHiddenNeurons>(
+        x, CoopVecComponentType::FloatE4M3,
+        inferWeightsFp8Buf, weightOffsets[0], CoopVecComponentType::FloatE4M3,
+        inferWeightsFp8Buf, biasOffsets[0], CoopVecComponentType::Float16,
+        CoopVecMatrixLayout::InferencingOptimal, false, 0);
+    h0 = max(h0, h0 * half(0.01));
+
+    var h1 = coopVecMatMulAdd<half, kNrcHiddenNeurons>(
+        h0, CoopVecComponentType::FloatE4M3,
+        inferWeightsFp8Buf, weightOffsets[1], CoopVecComponentType::FloatE4M3,
+        inferWeightsFp8Buf, biasOffsets[1], CoopVecComponentType::Float16,
+        CoopVecMatrixLayout::InferencingOptimal, false, 0);
+    h1 = max(h1, h1 * half(0.01));
+
+    var y = coopVecMatMulAdd<half, kNrcOutputNeurons>(
+        h1, CoopVecComponentType::FloatE4M3,
+        inferWeightsFp8Buf, weightOffsets[2], CoopVecComponentType::FloatE4M3,
+        inferWeightsFp8Buf, biasOffsets[2], CoopVecComponentType::Float16,
+        CoopVecMatrixLayout::InferencingOptimal, false, 0);
+    y = max(y, y * half(0.01));
+
+    float3 rad = float3(float(y[0]), float(y[1]), float(y[2]));
+    return all(isfinite(rad)) ? clamp(rad, float3(0.0f, 0.0f, 0.0f), float3(32.0f, 32.0f, 32.0f)) : float3(0.0f, 0.0f, 0.0f);
+}

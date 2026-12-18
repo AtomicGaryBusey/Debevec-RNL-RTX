@@ -19,6 +19,7 @@ struct Av1ExportConfig {
     float paperWhiteNits = 203.0f;
     float maxNits = 1000.0f;
     float exposureScale = 1.0f;
+    bool enableQuantizationMap = true;
 };
 
 class Av1Exporter {
@@ -43,6 +44,7 @@ public:
 
     uint32_t encodedFrameCount() const { return frameIndex_; }
     uint64_t totalBitstreamBytes() const { return totalBytes_; }
+    bool quantizationMapActive() const { return useQMap_; }
 
 private:
     bool createP010Pipeline(const VkContext& ctx, const std::string& shaderDir, uint32_t creditsW, uint32_t creditsH, std::string* err);
@@ -66,6 +68,23 @@ private:
     VkPipelineLayout p010PipeLayout_ = VK_NULL_HANDLE;
     VkPipeline p010Pipeline_ = VK_NULL_HANDLE;
     VkImageView boundHdrView_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout qMapDsl_ = VK_NULL_HANDLE;
+    VkDescriptorSet qMapSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout qMapPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline qMapPipeline_ = VK_NULL_HANDLE;
+    bool useQMap_ = false;
+    uint32_t qMapW_ = 0;
+    uint32_t qMapH_ = 0;
+    uint32_t qMapRowStride_ = 0;
+    uint32_t qMapTexelW_ = 0;
+    uint32_t qMapTexelH_ = 0;
+    int32_t qMapMinDelta_ = 0;
+    int32_t qMapMaxDelta_ = 0;
+    AllocatedBuffer qMapPackedBuf_;
+    VkImage qMapImage_ = VK_NULL_HANDLE;
+    VkImageView qMapView_ = VK_NULL_HANDLE;
+    VmaAllocation qMapAlloc_ = VK_NULL_HANDLE;
 
     AllocatedImage imgY_;
     AllocatedImage imgUV_;

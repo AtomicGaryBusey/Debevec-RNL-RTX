@@ -9,6 +9,7 @@ namespace rnl {
 
 struct NrcStats {
     bool enabled = false;
+    bool fp8Supported = false;
     uint32_t stepCount = 0;
     uint32_t lastSampleCount = 0;
     float lastRelLoss = 0.0f;
@@ -42,12 +43,16 @@ public:
     NrcStats queryStats(const VkContext& ctx);
 
     bool isSupported() const { return supported_; }
+    bool isFp8Supported() const { return fp8Supported_; }
     uint32_t stepCount() const { return stepCount_; }
     VkBuffer inferWeightsBuffer() const { return weightsInferBuf_.buffer; }
+    VkBuffer inferWeightsFp8Buffer() const { return weightsInferFp8Buf_.buffer; }
     VkBuffer samplesBuffer() const { return samplesBuf_.buffer; }
     VkBuffer countersBuffer() const { return countersBuf_.buffer; }
     const std::array<uint32_t, kTransitions>& inferWeightOffsets() const { return inferWeightOffsets_; }
     const std::array<uint32_t, kTransitions>& inferBiasOffsets() const { return inferBiasOffsets_; }
+    const std::array<uint32_t, kTransitions>& inferFp8WeightOffsets() const { return inferFp8WeightOffsets_; }
+    const std::array<uint32_t, kTransitions>& inferFp8BiasOffsets() const { return inferFp8BiasOffsets_; }
 
 private:
     struct LayerSizes {
@@ -56,6 +61,7 @@ private:
         size_t hostWeightBytes = 0;
         size_t trainWeightBytes = 0;
         size_t inferWeightBytes = 0;
+        size_t inferFp8WeightBytes = 0;
         size_t biasBytes = 0;
         uint32_t hostWeightOff = 0;
         uint32_t hostBiasOff = 0;
@@ -63,12 +69,16 @@ private:
         uint32_t trainBiasOff = 0;
         uint32_t inferWeightOff = 0;
         uint32_t inferBiasOff = 0;
+        uint32_t inferFp8WeightOff = 0;
+        uint32_t inferFp8BiasOff = 0;
     };
 
     bool supported_ = false;
+    bool fp8Supported_ = false;
     uint32_t stepCount_ = 0;
     size_t trainTotalBytes_ = 0;
     size_t inferTotalBytes_ = 0;
+    size_t inferFp8TotalBytes_ = 0;
     uint32_t trainTotalHalfCount_ = 0;
 
     std::array<LayerSizes, kTransitions> layers_{};
@@ -76,6 +86,8 @@ private:
     std::array<uint32_t, kTransitions> trainBiasOffsets_{};
     std::array<uint32_t, kTransitions> inferWeightOffsets_{};
     std::array<uint32_t, kTransitions> inferBiasOffsets_{};
+    std::array<uint32_t, kTransitions> inferFp8WeightOffsets_{};
+    std::array<uint32_t, kTransitions> inferFp8BiasOffsets_{};
 
     AllocatedBuffer weightsTrainBuf_;
     AllocatedBuffer gradsTrainBuf_;
@@ -83,6 +95,7 @@ private:
     AllocatedBuffer adamM1Buf_;
     AllocatedBuffer adamM2Buf_;
     AllocatedBuffer weightsInferBuf_;
+    AllocatedBuffer weightsInferFp8Buf_;
     AllocatedBuffer samplesBuf_;
     AllocatedBuffer countersBuf_;
     AllocatedBuffer statsReadbackBuf_;

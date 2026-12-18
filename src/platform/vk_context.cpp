@@ -15,6 +15,7 @@
 #include <sl_dlss.h>
 #include <sl_dlss_d.h>
 #include <sl_dlss_g.h>
+#include <sl_deepdvc.h>
 #include <sl_reflex.h>
 #include <sl_helpers_vk.h>
 
@@ -99,9 +100,10 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
             sl::kFeatureDLSS_RR,
             sl::kFeatureDLSS_G,
             sl::kFeatureReflex,
+            sl::kFeatureDeepDVC,
         };
         slPref.featuresToLoad = slFeats;
-        slPref.numFeaturesToLoad = 4;
+        slPref.numFeaturesToLoad = 5;
         slPref.renderAPI = sl::RenderAPI::eVulkan;
         slPref.logLevel = sl::LogLevel::eDefault;
         slPref.logMessageCallback = slLogCallback;
@@ -190,7 +192,7 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
     }
 
     if (streamlineActive_) {
-        sl::Feature slReqs[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureDLSS_G, sl::kFeatureReflex};
+        sl::Feature slReqs[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeatureDeepDVC};
         for (sl::Feature feat : slReqs) {
             sl::FeatureRequirements req{};
             if (slGetFeatureRequirements(feat, req) == sl::Result::eOk) {
@@ -282,7 +284,14 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
     }
 
     // 3. Query supported features & properties
-    VkPhysicalDeviceVideoMaintenance1FeaturesKHR vidMaintFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR};
+    VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloatFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+    VkPhysicalDeviceRayTracingMotionBlurFeaturesNV motionBlurFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MOTION_BLUR_FEATURES_NV, &atomicFloatFeat};
+    VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rtMaint1Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR, &motionBlurFeat};
+    VkPhysicalDevicePresentMeteringFeaturesNV presentMeterFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV, &rtMaint1Feat};
+    VkPhysicalDevicePresentWait2FeaturesKHR presentWait2Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, &presentMeterFeat};
+    VkPhysicalDevicePresentId2FeaturesKHR presentId2Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, &presentWait2Feat};
+    VkPhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR vidEncQMapFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_QUANTIZATION_MAP_FEATURES_KHR, &presentId2Feat};
+    VkPhysicalDeviceVideoMaintenance1FeaturesKHR vidMaintFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR, &vidEncQMapFeat};
     VkPhysicalDeviceVideoEncodeAV1FeaturesKHR av1EncFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR, &vidMaintFeat};
     VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT repCompFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT, &av1EncFeat};
     VkPhysicalDevicePresentIdFeaturesKHR presentIdFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, &repCompFeat};
@@ -319,6 +328,26 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
     VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &caps.ptlasProps};
     vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
 
+    if (caps.hasCoopVec && vkGetPhysicalDeviceCooperativeVectorPropertiesNV) {
+        uint32_t cvCount = 0;
+        vkGetPhysicalDeviceCooperativeVectorPropertiesNV(physicalDevice, &cvCount, nullptr);
+        std::vector<VkCooperativeVectorPropertiesNV> cvProps(
+            cvCount, VkCooperativeVectorPropertiesNV{VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_NV});
+        if (cvCount > 0) {
+            vkGetPhysicalDeviceCooperativeVectorPropertiesNV(physicalDevice, &cvCount, cvProps.data());
+        }
+        for (const auto& p : cvProps) {
+            if (p.inputType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                p.inputInterpretation == VK_COMPONENT_TYPE_FLOAT_E4M3_NV &&
+                p.matrixInterpretation == VK_COMPONENT_TYPE_FLOAT_E4M3_NV &&
+                p.biasInterpretation == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                p.resultType == VK_COMPONENT_TYPE_FLOAT16_KHR) {
+                caps.hasCoopVecFp8 = true;
+                break;
+            }
+        }
+    }
+
     // Check supported device extensions
     uint32_t extCount = 0;
     vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, nullptr);
@@ -343,30 +372,57 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
         VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
     };
     auto tryAddExt = [&](const char* name) {
-        if (hasDevExt(name)) {
+        if (!hasDevExt(name)) return false;
+        if (std::find_if(devExts.begin(), devExts.end(), [&](const char* e) {
+                return std::strcmp(e, name) == 0;
+            }) == devExts.end()) {
             devExts.push_back(name);
-            return true;
         }
-        return false;
+        return true;
     };
-    if (caps.hasLss || caps.hasSpheres) tryAddExt(VK_NV_RAY_TRACING_LINEAR_SWEPT_SPHERES_EXTENSION_NAME);
-    if (caps.hasClas) tryAddExt(VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME);
-    if (caps.hasPtlas) tryAddExt(VK_NV_PARTITIONED_ACCELERATION_STRUCTURE_EXTENSION_NAME);
-    if (caps.hasSerNv) tryAddExt(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
-    if (caps.hasCoopVec) tryAddExt(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME);
+    const bool enLss = (caps.hasLss || caps.hasSpheres) && tryAddExt(VK_NV_RAY_TRACING_LINEAR_SWEPT_SPHERES_EXTENSION_NAME);
+    const bool enClas = caps.hasClas && tryAddExt(VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+    const bool enPtlas = caps.hasPtlas && tryAddExt(VK_NV_PARTITIONED_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+    const bool enSerNv = caps.hasSerNv && tryAddExt(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+    const bool enCoopVec = caps.hasCoopVec && tryAddExt(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME);
+    const bool enMotionBlur = (motionBlurFeat.rayTracingMotionBlur == VK_TRUE) && tryAddExt(VK_NV_RAY_TRACING_MOTION_BLUR_EXTENSION_NAME);
+    caps.hasMotionBlur = enMotionBlur;
+    const bool enRtMaint1 = (rtMaint1Feat.rayTracingMaintenance1 == VK_TRUE) && tryAddExt(VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME);
+    caps.hasRtMaint1 = enRtMaint1;
+    caps.hasTraceRaysIndirect2 = enRtMaint1 && (rtMaint1Feat.rayTracingPipelineTraceRaysIndirect2 == VK_TRUE);
+    const bool enAtomicFloat = (atomicFloatFeat.shaderBufferFloat32AtomicAdd == VK_TRUE || atomicFloatFeat.shaderImageFloat32AtomicAdd == VK_TRUE)
+        && tryAddExt(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+    caps.hasShaderAtomicFloat = enAtomicFloat &&
+        (atomicFloatFeat.shaderBufferFloat32AtomicAdd == VK_TRUE) &&
+        (atomicFloatFeat.shaderImageFloat32AtomicAdd == VK_TRUE);
+    const bool enPresentWait2 = (presentId2Feat.presentId2 == VK_TRUE) && (presentWait2Feat.presentWait2 == VK_TRUE)
+        && hasDevExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && hasDevExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME)
+        && tryAddExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && tryAddExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+    caps.hasPresentWait2 = enPresentWait2;
+    const bool enPresentMeter = (presentMeterFeat.presentMetering == VK_TRUE) && tryAddExt(VK_NV_PRESENT_METERING_EXTENSION_NAME);
+    caps.hasPresentMetering = enPresentMeter;
+
     tryAddExt(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+    bool enAv1Enc = false;
+    bool enVidMaint1 = false;
+    bool enVidEncQMap = false;
     if (tryAddExt(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) &&
         tryAddExt(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME) &&
         tryAddExt(VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME)) {
-        tryAddExt(VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME);
+        enAv1Enc = true;
+        enVidMaint1 = tryAddExt(VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME);
         caps.hasAv1Encode = (av1EncFeat.videoEncodeAV1 == VK_TRUE);
+        if (caps.hasAv1Encode && enVidMaint1 && (vidEncQMapFeat.videoEncodeQuantizationMap == VK_TRUE)) {
+            enVidEncQMap = tryAddExt(VK_KHR_VIDEO_ENCODE_QUANTIZATION_MAP_EXTENSION_NAME);
+        }
+        caps.hasAv1QuantMap = enVidEncQMap;
     }
-    if (caps.hasOpticalFlow) tryAddExt(VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
+    const bool enOf = caps.hasOpticalFlow && tryAddExt(VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
     caps.hasLowLatency2 = tryAddExt(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
     caps.hasHdrMetadata = tryAddExt(VK_EXT_HDR_METADATA_EXTENSION_NAME);
 
     if (streamlineActive_) {
-        sl::Feature slReqs[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureDLSS_G, sl::kFeatureReflex};
+        sl::Feature slReqs[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeatureDeepDVC};
         for (sl::Feature feat : slReqs) {
             sl::FeatureRequirements req{};
             if (slGetFeatureRequirements(feat, req) == sl::Result::eOk) {
@@ -436,12 +492,46 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
         pushQueue(opticalFlowFamily);
     }
 
-    // Disable unsupported optional features explicitly before chaining
+    // Disable unsupported optional features explicitly & chain ONLY enabled extensions
     asFeat.accelerationStructureIndirectBuild = VK_FALSE;
     asFeat.accelerationStructureHostCommands = VK_FALSE;
     v12Feat.bufferDeviceAddress = VK_TRUE;
     v13Feat.synchronization2 = VK_TRUE;
     v13Feat.dynamicRendering = VK_TRUE;
+
+    void* devNext = nullptr;
+    auto chainFeat = [&](void* s) {
+        auto* hdr = reinterpret_cast<VkBaseOutStructure*>(s);
+        hdr->pNext = reinterpret_cast<VkBaseOutStructure*>(devNext);
+        devNext = s;
+    };
+    if (enVidEncQMap) chainFeat(&vidEncQMapFeat);
+    if (enVidMaint1) chainFeat(&vidMaintFeat);
+    if (enAv1Enc) chainFeat(&av1EncFeat);
+    if (enOf) chainFeat(&ofFeat);
+    if (enPresentMeter) chainFeat(&presentMeterFeat);
+    if (enPresentWait2) {
+        chainFeat(&presentWait2Feat);
+        chainFeat(&presentId2Feat);
+    }
+    if (enAtomicFloat) chainFeat(&atomicFloatFeat);
+    if (enMotionBlur) chainFeat(&motionBlurFeat);
+    if (enRtMaint1) chainFeat(&rtMaint1Feat);
+    if (enCoopVec) chainFeat(&coopVecFeat);
+    if (enLss) chainFeat(&lssFeat);
+    if (enClas) chainFeat(&clasFeat);
+    if (enPtlas) chainFeat(&ptlasFeat);
+    if (enSerNv) chainFeat(&serNvFeat);
+    chainFeat(&repCompFeat);
+    chainFeat(&presentIdFeat);
+    chainFeat(&uilFeat);
+    chainFeat(&rqFeat);
+    chainFeat(&rtFeat);
+    chainFeat(&asFeat);
+    chainFeat(&v12Feat);
+    chainFeat(&v13Feat);
+    chainFeat(&v14Feat);
+    feat2.pNext = devNext;
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &feat2};
     dci.queueCreateInfoCount = static_cast<uint32_t>(qcis.size());
@@ -460,6 +550,59 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
     computeQueue = (computeFamily != UINT32_MAX) ? [&]() { VkQueue q = VK_NULL_HANDLE; vkGetDeviceQueue(device, computeFamily, 0, &q); return q; }() : graphicsQueue;
     if (videoEncodeFamily != UINT32_MAX) vkGetDeviceQueue(device, videoEncodeFamily, 0, &videoEncodeQueue);
 
+    // Probe AV1 10-bit quantization delta map properties when enabled
+    if (caps.hasAv1QuantMap && vkGetPhysicalDeviceVideoCapabilitiesKHR && vkGetPhysicalDeviceVideoFormatPropertiesKHR) {
+        VkVideoEncodeAV1ProfileInfoKHR av1Prof{VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR};
+        av1Prof.stdProfile = STD_VIDEO_AV1_PROFILE_MAIN;
+        VkVideoEncodeUsageInfoKHR usageInfo{VK_STRUCTURE_TYPE_VIDEO_ENCODE_USAGE_INFO_KHR, &av1Prof};
+        usageInfo.videoUsageHints = VK_VIDEO_ENCODE_USAGE_RECORDING_BIT_KHR;
+        usageInfo.videoContentHints = VK_VIDEO_ENCODE_CONTENT_RENDERED_BIT_KHR;
+        usageInfo.tuningMode = VK_VIDEO_ENCODE_TUNING_MODE_HIGH_QUALITY_KHR;
+        VkVideoProfileInfoKHR prof{VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR, &usageInfo};
+        prof.videoCodecOperation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+        prof.chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
+        prof.lumaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+        prof.chromaBitDepth = VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
+
+        VkVideoEncodeAV1QuantizationMapCapabilitiesKHR av1QMapCaps{VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_QUANTIZATION_MAP_CAPABILITIES_KHR};
+        VkVideoEncodeQuantizationMapCapabilitiesKHR qMapCaps{VK_STRUCTURE_TYPE_VIDEO_ENCODE_QUANTIZATION_MAP_CAPABILITIES_KHR, &av1QMapCaps};
+        VkVideoEncodeAV1CapabilitiesKHR av1Caps{VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR, &qMapCaps};
+        VkVideoEncodeCapabilitiesKHR encCaps{VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR, &av1Caps};
+        VkVideoCapabilitiesKHR vidCaps{VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR, &encCaps};
+        if (vkGetPhysicalDeviceVideoCapabilitiesKHR(physicalDevice, &prof, &vidCaps) == VK_SUCCESS &&
+            av1QMapCaps.minQIndexDelta < av1QMapCaps.maxQIndexDelta) {
+            VkVideoProfileListInfoKHR profList{VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR};
+            profList.profileCount = 1;
+            profList.pProfiles = &prof;
+            VkPhysicalDeviceVideoFormatInfoKHR vfi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR, &profList};
+            vfi.imageUsage = VK_IMAGE_USAGE_VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR;
+            uint32_t fmtCnt = 0;
+            vkGetPhysicalDeviceVideoFormatPropertiesKHR(physicalDevice, &vfi, &fmtCnt, nullptr);
+            if (fmtCnt > 0) {
+                std::vector<VkVideoFormatPropertiesKHR> vfmts(fmtCnt, VkVideoFormatPropertiesKHR{VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR});
+                std::vector<VkVideoFormatQuantizationMapPropertiesKHR> qprops(fmtCnt, VkVideoFormatQuantizationMapPropertiesKHR{VK_STRUCTURE_TYPE_VIDEO_FORMAT_QUANTIZATION_MAP_PROPERTIES_KHR});
+                std::vector<VkVideoFormatAV1QuantizationMapPropertiesKHR> av1qprops(fmtCnt, VkVideoFormatAV1QuantizationMapPropertiesKHR{VK_STRUCTURE_TYPE_VIDEO_FORMAT_AV1_QUANTIZATION_MAP_PROPERTIES_KHR});
+                for (uint32_t fi = 0; fi < fmtCnt; ++fi) {
+                    qprops[fi].pNext = &av1qprops[fi];
+                    vfmts[fi].pNext = &qprops[fi];
+                }
+                vkGetPhysicalDeviceVideoFormatPropertiesKHR(physicalDevice, &vfi, &fmtCnt, vfmts.data());
+                for (uint32_t fi = 0; fi < fmtCnt; ++fi) {
+                    if (vfmts[fi].format == VK_FORMAT_R8_SINT && qprops[fi].quantizationMapTexelSize.width > 0 && qprops[fi].quantizationMapTexelSize.height > 0) {
+                        caps.av1QuantMapMinDelta = av1QMapCaps.minQIndexDelta;
+                        caps.av1QuantMapMaxDelta = av1QMapCaps.maxQIndexDelta;
+                        caps.av1QuantMapTexelW = qprops[fi].quantizationMapTexelSize.width;
+                        caps.av1QuantMapTexelH = qprops[fi].quantizationMapTexelSize.height;
+                        break;
+                    }
+                }
+            }
+        }
+        if (caps.av1QuantMapTexelW == 0 || caps.av1QuantMapTexelH == 0) {
+            caps.hasAv1QuantMap = false;
+        }
+    }
+
     // Check Streamline feature readiness
     if (streamlineActive_) {
         bool b = false;
@@ -467,9 +610,23 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
         b = false;
         caps.dlssRrLoaded = (slIsFeatureLoaded(sl::kFeatureDLSS_RR, b) == sl::Result::eOk && b);
         b = false;
-        caps.dlssGLoaded = (slIsFeatureLoaded(sl::kFeatureDLSS_G, b) == sl::Result::eOk && b);
+        caps.dlssGSupported = (slIsFeatureLoaded(sl::kFeatureDLSS_G, b) == sl::Result::eOk && b);
+        caps.dlssGLoaded = caps.dlssGSupported;
         b = false;
         caps.reflexLoaded = (slIsFeatureLoaded(sl::kFeatureReflex, b) == sl::Result::eOk && b);
+        b = false;
+        caps.deepDvcLoaded = (slIsFeatureLoaded(sl::kFeatureDeepDVC, b) == sl::Result::eOk && b);
+
+        if (caps.dlssGSupported) {
+            sl::DLSSGState gs{};
+            if (slDLSSGGetState(sl::ViewportHandle(0), gs, nullptr) == sl::Result::eOk && gs.numFramesToGenerateMax > 0) {
+                caps.dlssGMaxFramesToGen = gs.numFramesToGenerateMax;
+            }
+            if (desc.headless || !desc.startWithDlssG) {
+                slSetFeatureLoaded(sl::kFeatureDLSS_G, false);
+                caps.dlssGLoaded = false;
+            }
+        }
     }
 
     // 5. Query explicit heap0 / heap1 memory types and initialize VMA
@@ -655,9 +812,16 @@ bool VkContext::createOrRecreateSwapchain(uint32_t width, uint32_t height, bool 
     VkSurfaceFormatKHR chosen{};
     VkSwapchainKHR newSwp = VK_NULL_HANDLE;
     VkResult lastRes = VK_ERROR_INITIALIZATION_FAILED;
+    bool pw2Used = false;
+
+    const VkSwapchainCreateFlagsKHR wantPw2Flags =
+        (caps.hasPresentWait2 && !caps.dlssGLoaded)
+        ? (VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR)
+        : 0;
 
     for (const auto& cand : candidates) {
         VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        sci.flags = wantPw2Flags;
         sci.surface = surface;
         sci.minImageCount = imgCount;
         sci.imageFormat = cand.format;
@@ -675,7 +839,17 @@ bool VkContext::createOrRecreateSwapchain(uint32_t width, uint32_t height, bool 
         lastRes = vkCreateSwapchainKHR(device, &sci, nullptr, &newSwp);
         if (lastRes == VK_SUCCESS && newSwp != VK_NULL_HANDLE) {
             chosen = cand;
+            pw2Used = (wantPw2Flags != 0);
             break;
+        }
+        if (wantPw2Flags != 0) {
+            sci.flags = 0;
+            lastRes = vkCreateSwapchainKHR(device, &sci, nullptr, &newSwp);
+            if (lastRes == VK_SUCCESS && newSwp != VK_NULL_HANDLE) {
+                chosen = cand;
+                pw2Used = false;
+                break;
+            }
         }
         std::fprintf(stderr, "vkCreateSwapchainKHR candidate fmt=%d cs=%d failed (VkResult=%d), trying fallback\n",
             int(cand.format), int(cand.colorSpace), int(lastRes));
@@ -684,6 +858,7 @@ bool VkContext::createOrRecreateSwapchain(uint32_t width, uint32_t height, bool 
     if (lastRes != VK_SUCCESS || newSwp == VK_NULL_HANDLE) {
         return false;
     }
+    swapchainPresentWait2Active = pw2Used;
 
     if (oldSwp) {
         for (auto iv : swapchainViews) vkDestroyImageView(device, iv, nullptr);
@@ -716,10 +891,33 @@ void VkContext::destroySwapchain() {
     for (auto iv : swapchainViews) vkDestroyImageView(device, iv, nullptr);
     swapchainViews.clear();
     swapchainImages.clear();
+    swapchainPresentWait2Active = false;
     if (swapchain && device) {
         vkDestroySwapchainKHR(device, swapchain, nullptr);
         swapchain = VK_NULL_HANDLE;
     }
+}
+
+bool VkContext::setDlssGFeatureLoaded(bool enable) {
+    if (!streamlineActive_ || !caps.dlssGSupported) return false;
+    if (caps.dlssGLoaded == enable && swapchain != VK_NULL_HANDLE) return true;
+    if (device) vkDeviceWaitIdle(device);
+    destroySwapchain();
+    if (slSetFeatureLoaded(sl::kFeatureDLSS_G, enable) == sl::Result::eOk) {
+        bool b = false;
+        slIsFeatureLoaded(sl::kFeatureDLSS_G, b);
+        caps.dlssGLoaded = b;
+        return true;
+    }
+    return false;
+}
+
+void VkContext::waitForPresent2(uint64_t presentId, uint64_t timeoutNs) const {
+    if (!swapchainPresentWait2Active || !swapchain || !vkWaitForPresent2KHR || presentId == 0) return;
+    VkPresentWait2InfoKHR info{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR};
+    info.presentId = presentId;
+    info.timeout = timeoutNs;
+    vkWaitForPresent2KHR(device, swapchain, &info);
 }
 
 bool VkContext::setFullscreen(bool enable) {
@@ -1087,8 +1285,15 @@ void VkContext::immediateSubmit(const std::function<void(VkCommandBuffer cmd)>& 
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbsi;
-    vkQueueSubmit2(graphicsQueue, 1, &si, immediateFence);
-    vkWaitForFences(device, 1, &immediateFence, VK_TRUE, UINT64_MAX);
+    VkResult qr = vkQueueSubmit2(graphicsQueue, 1, &si, immediateFence);
+    if (qr != VK_SUCCESS) {
+        std::fprintf(stderr, "[VkContext] immediateSubmit vkQueueSubmit2 failed: %d\n", int(qr));
+        return;
+    }
+    VkResult wr = vkWaitForFences(device, 1, &immediateFence, VK_TRUE, UINT64_MAX);
+    if (wr != VK_SUCCESS) {
+        std::fprintf(stderr, "[VkContext] immediateSubmit vkWaitForFences failed: %d (valErrors=%u)\n", int(wr), validationErrorCount);
+    }
 }
 
 void VkContext::uploadBufferData(AllocatedBuffer& dst, const void* data, VkDeviceSize size) const {

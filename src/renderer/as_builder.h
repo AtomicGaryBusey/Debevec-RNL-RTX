@@ -40,8 +40,21 @@ struct BlasHandle {
 
 class RnlAccelerationStructures {
 public:
-    bool buildFromScene(const VkContext& ctx, const RnlScene& scene, std::string* err = nullptr);
+    bool buildFromScene(const VkContext& ctx, const RnlScene& scene, std::string* err = nullptr, const std::string& shaderDir = RNL_DEFAULT_SHADER_DIR);
+    bool initTier4Dynamic(const VkContext& ctx, const RnlScene& scene, const std::string& shaderDir, std::string* err = nullptr);
+    void updateTier4DynamicScene(
+        const VkContext& ctx,
+        VkCommandBuffer cmd,
+        float timeSec,
+        float dispAmp,
+        bool enableOrbit,
+        bool enableMotionBlur,
+        float shutterSpeed,
+        float dtSec,
+        bool& outUpdated) const;
     void destroy(const VkContext& ctx);
+
+    static void evalHeroSphereXform(float timeSec, bool enableOrbit, float& outAngleRad, float& outLiftY);
 
     BlasHandle triBlas;
     BlasHandle sphereBlas;
@@ -78,11 +91,65 @@ public:
     AllocatedBuffer ptlasBuf;
     AllocatedBuffer ptlasScratchBuf;
 
+    // Tier 4 Blackwell Dynamic CLAS Templates + PTLAS + Hardware Motion Blur TLAS
+    BlasHandle tier4StaticSphereBlas;
+    BlasHandle tier4HeroSphereBlas;
+    BlasHandle tier4Tlas;
+    BlasHandle motionTlas;
+    bool hasTier4Motion = false;
+    bool hasTier4DynamicClas = false;
+    uint32_t tier4StaticSphereCount = 0;
+    uint32_t tier4HeroSphereCount = 0;
+    uint32_t clasVertexCount = 0;
+
+    AllocatedBuffer tier4StaticSpherePosBuf;
+    AllocatedBuffer tier4StaticSphereRadBuf;
+    AllocatedBuffer tier4StaticSphereMapBuf;
+    AllocatedBuffer tier4HeroSpherePosBuf;
+    AllocatedBuffer tier4HeroSphereRadBuf;
+    AllocatedBuffer tier4HeroSphereMapBuf;
+
+    AllocatedBuffer clasDynVertexBuf;
+    AllocatedBuffer clasTemplateDataBuf;
+    AllocatedBuffer clasTemplateAddrsBuf;
+    AllocatedBuffer clasTemplateSizesBuf;
+    AllocatedBuffer clasDynClusterDataBuf;
+    AllocatedBuffer clasDynClusterAddrsBuf;
+    AllocatedBuffer clasDynClusterSizesBuf;
+    AllocatedBuffer clasDynBlasDataBuf;
+    AllocatedBuffer clasDynSrcInfosBuf;
+    AllocatedBuffer clasDynBlasSrcInfoBuf;
+    AllocatedBuffer clasDynBlasAddrDevBuf;
+    AllocatedBuffer clasDynBlasSizeDevBuf;
+    AllocatedBuffer clasDynScratchBuf;
+    VkDeviceAddress clasDynPedestalBlasAddr = 0;
+
+    AllocatedBuffer ptlasDynBuf;
+    AllocatedBuffer ptlasDynScratchBuf;
+    AllocatedBuffer ptlasDynInstsDevBuf;
+    AllocatedBuffer ptlasDynCmdBuf;
+    AllocatedBuffer ptlasDynCountBuf;
+
+    AllocatedBuffer tier4TlasInstsDevBuf;
+    AllocatedBuffer tier4TlasScratchBuf;
+    AllocatedBuffer motionInstDevBuf;
+    AllocatedBuffer motionTlasScratchBuf;
+
     uint32_t genwormLssCount = 0;
     uint32_t coltopLssCount = 0;
 
 private:
     bool buildTier3MegaGeometry(const VkContext& ctx, const RnlScene& scene, std::string* err);
+    bool buildTier4StaticAndHeroSpheres(const VkContext& ctx, const RnlScene& scene, std::string* err);
+
+    std::vector<uint32_t> clasVertBase_;
+    VkDescriptorSetLayout displaceDsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout displacePl_ = VK_NULL_HANDLE;
+    VkPipeline displacePipe_ = VK_NULL_HANDLE;
+    VkDescriptorPool displaceDp_ = VK_NULL_HANDLE;
+    VkDescriptorSet displaceDs_ = VK_NULL_HANDLE;
+    mutable float lastDispAmp_ = -1.0f;
+    mutable float lastDispTime_ = -1.0f;
 };
 
 } // namespace rnl

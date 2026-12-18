@@ -18,6 +18,7 @@ enum class RenderTier : uint32_t {
     ReferenceParity = 0, // Tier 1: Exact 1998 Radiance math + exact pflare
     Showcase = 1,        // Tier 2: Blackwell SER + DLSS-RR + scRGB/HDR10
     Tier3Neural = 2,     // Tier 3: Spectral/Caustics + CLAS + CoopVec NRC
+    Tier4Ultra = 3,      // Tier 4: Motion Blur + Dynamic CLAS/PTLAS + FP8 NRC + Volumetrics + Adaptive Indirect + DLSS-G + DeepDVC
 };
 
 struct RenderSettings {
@@ -56,6 +57,26 @@ struct RenderSettings {
     float dispersionStrength = 0.015f;
     float causticIntensity = 1.0f;
     float nrcLearningRate = 0.002f;
+
+    // Tier 4 Blackwell Ultra options
+    bool enableMotionBlur = true;
+    float shutterSpeed = 0.65f;
+    float fogDensity = 0.045f;
+    float fogAnisotropy = 0.68f;
+    float probeYawDeg = 0.0f;
+    float sunBoost = 1.65f;
+    float pedestalDisp = 0.55f;
+    bool enableAdaptiveRt = true;
+    float adaptiveThreshold = 0.35f;
+    bool enableFp8Nrc = true;
+    bool enablePhysicsOrbit = true;
+    bool showClasClusters = false;
+    uint32_t dlssGFrames = 2; // 1 = 2x, 2 = 3x, 3 = 4x (clamped to numFramesToGenerateMax)
+    bool enableDeepDvc = false;
+    float deepDvcIntensity = 0.55f;
+    float deepDvcSaturation = 0.35f;
+    float animTimeSec = 0.0f;
+    float animDtSec = 1.0f / 60.0f;
 };
 
 struct alignas(16) GpuFrameParams {
@@ -109,6 +130,11 @@ struct GpuTimingStats {
     bool dlssSrUsed = false;
     bool tier3ClasActive = false;
     uint32_t clasClusterCount = 0;
+    bool tier4MotionActive = false;
+    bool tier4Fp8NrcActive = false;
+    bool tier4AdaptiveActive = false;
+    bool tier4CausticsFloatActive = false;
+    uint32_t adaptiveRayCount = 0;
     ReflexTelemetry reflex{};
     NrcStats nrc{};
 };
@@ -160,9 +186,16 @@ public:
 
     uint32_t targetWidth() const { return targetW_; }
     uint32_t targetHeight() const { return targetH_; }
+    uint32_t renderWidth() const { return shwRenderW_ > 0 ? shwRenderW_ : targetW_; }
+    uint32_t renderHeight() const { return shwRenderH_ > 0 ? shwRenderH_ : targetH_; }
     uint32_t accumCount() const { return accumCount_; }
     const AllocatedImage& finalImage() const { return imgFinal_; }
     const AllocatedImage& linearHdrImage() const { return imgLinearHdr_; }
+    const AllocatedImage& motionVectorImage() const { return imgShwMotionVec_; }
+    const AllocatedImage& ndcDepthImage() const { return imgShwNdcDepth_; }
+    const AllocatedImage& linearDepthImage() const { return imgShwLinDepth_; }
+    const AllocatedImage& reactiveMaskImage() const { return imgShwReactive_; }
+    const AllocatedImage& adaptiveMetricImage() const { return imgShwAdaptMetric_; }
 
 private:
     bool createPipelines(const VkContext& ctx, const std::string& shaderDir, std::string* err);
@@ -171,6 +204,7 @@ private:
     void updateRtDescriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
     void updateShowcaseDescriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
     void updateTier3Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
+    void updateTier4Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
     void updatePostDescriptors(const VkContext& ctx);
     void dispatchPostOp(VkCommandBuffer cmd, uint32_t setIndex, uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH, uint32_t op, float p0 = 0.0f, float p1 = 0.0f);
 
@@ -202,6 +236,18 @@ private:
     AllocatedBuffer causticAtomicBuf_;
     AllocatedBuffer causticSbtBuf_;
     AllocatedBuffer tier3SbtBuf_;
+    AllocatedBuffer tier4ExtraBuf_;
+    AllocatedBuffer tier4CausticSbtBuf_;
+    AllocatedBuffer tier4SbtBuf_;
+    AllocatedBuffer tier4AdaptiveSbtBuf_;
+    AllocatedBuffer tier4ActivePixelsBuf_;
+    AllocatedBuffer tier4ActiveCounterBuf_;
+    AllocatedBuffer tier4IndirectCmdBuf_;
+    AllocatedBuffer tier4CounterReadbackBuf_;
+    float prevHeroTimeSec_ = 0.0f;
+    bool prevOrbit_ = false;
+    bool hasPrevHeroPose_ = false;
+    bool tier4Init_ = false;
     VkStridedDeviceAddressRegionKHR sbtRaygen_{};
     VkStridedDeviceAddressRegionKHR sbtMiss_{};
     VkStridedDeviceAddressRegionKHR sbtHit_{};
@@ -218,6 +264,18 @@ private:
     VkStridedDeviceAddressRegionKHR tier3SbtMiss_{};
     VkStridedDeviceAddressRegionKHR tier3SbtHit_{};
     VkStridedDeviceAddressRegionKHR tier3SbtCallable_{};
+    VkStridedDeviceAddressRegionKHR tier4CausticSbtRaygen_{};
+    VkStridedDeviceAddressRegionKHR tier4CausticSbtMiss_{};
+    VkStridedDeviceAddressRegionKHR tier4CausticSbtHit_{};
+    VkStridedDeviceAddressRegionKHR tier4CausticSbtCallable_{};
+    VkStridedDeviceAddressRegionKHR tier4SbtRaygen_{};
+    VkStridedDeviceAddressRegionKHR tier4SbtMiss_{};
+    VkStridedDeviceAddressRegionKHR tier4SbtHit_{};
+    VkStridedDeviceAddressRegionKHR tier4SbtCallable_{};
+    VkStridedDeviceAddressRegionKHR tier4AdaptiveSbtRaygen_{};
+    VkStridedDeviceAddressRegionKHR tier4AdaptiveSbtMiss_{};
+    VkStridedDeviceAddressRegionKHR tier4AdaptiveSbtHit_{};
+    VkStridedDeviceAddressRegionKHR tier4AdaptiveSbtCallable_{};
 
     AllocatedImage imgAccum_;
     AllocatedImage imgLinearHdr_;
@@ -243,6 +301,8 @@ private:
     AllocatedImage imgShwNormDepth_[2];
     AllocatedImage imgShwDlssOut_;
     AllocatedImage imgCausticMap_;
+    AllocatedImage imgShwNdcDepth_;
+    AllocatedImage imgShwAdaptMetric_;
 
     VkDescriptorPool descPool_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout rtDsl_ = VK_NULL_HANDLE;
@@ -269,6 +329,32 @@ private:
     VkDescriptorSet tier3Sets_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkPipelineLayout tier3PipeLayout_ = VK_NULL_HANDLE;
     VkPipeline tier3Pipe_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout tier4CausticRtDsl_ = VK_NULL_HANDLE;
+    VkDescriptorSet tier4CausticRtSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout tier4CausticRtPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline tier4CausticRtPipe_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout tier4CausticResolveDsl_ = VK_NULL_HANDLE;
+    VkDescriptorSet tier4CausticResolveSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout tier4CausticResolvePipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline tier4CausticResolvePipe_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout tier4Dsl_ = VK_NULL_HANDLE;
+    VkDescriptorSet tier4Sets_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkPipelineLayout tier4PipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline tier4Pipe_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout tier4AdaptPrepDsl_ = VK_NULL_HANDLE;
+    VkDescriptorSet tier4AdaptPrepSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout tier4AdaptPrepPipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline tier4AdaptPrepPipe_ = VK_NULL_HANDLE;
+    VkPipeline tier4AdaptFinalizePipe_ = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout tier4AdaptiveDsl_ = VK_NULL_HANDLE;
+    VkDescriptorSet tier4AdaptiveSet_ = VK_NULL_HANDLE;
+    VkPipelineLayout tier4AdaptivePipeLayout_ = VK_NULL_HANDLE;
+    VkPipeline tier4AdaptivePipe_ = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout postDsl_ = VK_NULL_HANDLE;
     VkPipelineLayout postPipeLayout_ = VK_NULL_HANDLE;

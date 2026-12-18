@@ -2,6 +2,8 @@
 
 [[vk::binding(0, 0)]] SamplerState gLinearSamp;
 [[vk::binding(1, 0)]] Texture2D<float4> gSrcHdr;
+[[vk::binding(2, 0)]] Texture2D<float4> gHudless;
+[[vk::binding(3, 0)]] Texture2D<float4> gUiOverlay;
 
 struct HdrDisplayPush
 {
@@ -144,4 +146,52 @@ float4 fsMain(VsOut input) : SV_Target0
 
     // scRGB FP16: 1.0 = 80 nits (allows wide-gamut negative primaries while non-negative luminance)
     return float4(nits / 80.0f, 1.0f);
+}
+
+float3 srgbToLinearDisp(float3 c)
+{
+    float3 lo = c / 12.92f;
+    float3 hi = pow(max((c + 0.055f) / 1.055f, float3(0.0f, 0.0f, 0.0f)), float3(2.4f, 2.4f, 2.4f));
+    return select(c <= 0.04045f, lo, hi);
+}
+
+float3 pqToLinearNits(float3 pq)
+{
+    const float m1Inv = 1.0f / 0.1593017578125f;
+    const float m2Inv = 1.0f / 78.84375f;
+    const float c1 = 0.8359375f;
+    const float c2 = 18.8515625f;
+    const float c3 = 18.6875f;
+    float3 p = pow(clamp(pq, float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f)), float3(m2Inv, m2Inv, m2Inv));
+    float3 num = max(p - c1, float3(0.0f, 0.0f, 0.0f));
+    float3 den = max(c2 - c3 * p, float3(1e-6f, 1e-6f, 1e-6f));
+    return pow(num / den, float3(m1Inv, m1Inv, m1Inv)) * 10000.0f;
+}
+
+[shader("fragment")]
+float4 fsCompositeUi(VsOut input) : SV_Target0
+{
+    int3 ip = int3(int2(input.pos.xy), 0);
+    float4 hud = gHudless.Load(ip);
+    float4 ui = gUiOverlay.Load(ip);
+    float a = saturate(ui.a);
+    if (a <= 1e-4f) return hud;
+
+    if (pc.outMode == 0u)
+    {
+        // ui.rgb is already premultiplied sRGB over clear {0,0,0,0}
+        return float4(hud.rgb * (1.0f - a) + ui.rgb, 1.0f);
+    }
+
+    float3 uiStraightSrgb = clamp(ui.rgb / max(a, 1e-4f), float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f));
+    float3 uiLin709 = srgbToLinearDisp(uiStraightSrgb) * 220.0f;
+    if (pc.outMode == 2u)
+    {
+        float3 hudNits2020 = pqToLinearNits(hud.rgb);
+        float3 uiNits2020 = max(float3(0.0f, 0.0f, 0.0f), bt709ToBt2020(uiLin709));
+        return float4(linearNitsToPq(hudNits2020 * (1.0f - a) + uiNits2020 * a), 1.0f);
+    }
+
+    float3 uiScRgb = (uiLin709 / 80.0f) * a;
+    return float4(hud.rgb * (1.0f - a) + uiScRgb, 1.0f);
 }

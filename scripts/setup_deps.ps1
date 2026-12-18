@@ -5,7 +5,9 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$IncludeReferenceImages
+    [switch]$IncludeReferenceImages,
+    [ValidateSet("arm64", "x64", "all")]
+    [string]$Arch = "arm64"
 )
 
 $ErrorActionPreference = "Stop"
@@ -59,11 +61,17 @@ if (-not (Test-Path (Join-Path $RtxnsDir "src\NeuralShading_Shaders"))) {
 
 # 3. Verify prebuilt external toolchains / SDKs
 $Checks = @(
-    @{ Name = "Shader Slang ARM64 (third_party/slang)"; Path = "third_party\slang\bin\slangc.exe"; Url = "https://github.com/shader-slang/slang/releases (v2026.24.1 Windows aarch64)" },
-    @{ Name = "NVIDIA Streamline ARM64 (third_party/streamline)"; Path = "third_party\streamline\lib\arm64\sl.interposer.lib"; Url = "https://github.com/NVIDIA-RTX/Streamline (v2.14+ Windows ARM64)" },
-    @{ Name = "LunarG Vulkan SDK ARM64"; Path = "C:\VulkanSDK\1.4.370.0\Bin\spirv-val.exe"; Url = "https://vulkan.lunarg.com/sdk/home (1.4.370.0+)" },
-    @{ Name = "FFmpeg ARM64"; Path = "C:\tools\ffmpeg\lib\avformat.lib"; Url = "https://www.gyan.dev/ffmpeg/builds/ or custom ARM64 LGPL/GPL dev package at C:\tools\ffmpeg" }
+    @{ Name = "Shader Slang (third_party/slang)"; Path = "third_party\slang\bin\slangc.exe"; Url = "https://github.com/shader-slang/slang/releases (v2026.24.1)" },
+    @{ Name = "LunarG Vulkan SDK"; Path = "C:\VulkanSDK\1.4.370.0\Bin\spirv-val.exe"; Url = "https://vulkan.lunarg.com/sdk/home (1.4.370.0+)" }
 )
+if ($Arch -in @("arm64", "all")) {
+    $Checks += @{ Name = "NVIDIA Streamline ARM64 (third_party/streamline)"; Path = "third_party\streamline\lib\arm64\sl.interposer.lib"; Url = "https://github.com/NVIDIA-RTX/Streamline (v2.14+ Windows ARM64)" }
+    $Checks += @{ Name = "FFmpeg ARM64"; Path = "C:\tools\ffmpeg\lib\avformat.lib"; Url = "https://www.gyan.dev/ffmpeg/builds/ or ARM64 dev package at C:\tools\ffmpeg" }
+}
+if ($Arch -in @("x64", "all")) {
+    $Checks += @{ Name = "NVIDIA Streamline x64 (third_party/streamline)"; Path = "third_party\streamline\lib\x64\sl.interposer.lib"; Url = "https://github.com/NVIDIA-RTX/Streamline (v2.14+ Windows x64)" }
+    $Checks += @{ Name = "FFmpeg x64"; Path = "C:\tools\ffmpeg-x64\lib\avformat.lib"; Url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases (win64-gpl-shared at C:\tools\ffmpeg-x64)" }
+}
 
 $Missing = 0
 foreach ($c in $Checks) {
@@ -79,8 +87,17 @@ foreach ($c in $Checks) {
 if ($Missing -gt 0) {
     Write-Host "`nNote: You can override VULKAN_SDK_DIR, FFMPEG_ROOT, STREAMLINE_ROOT, and SLANG_ROOT via CMake cache variables." -ForegroundColor Yellow
 } else {
-    Write-Host "`nAll dependencies verified! Configure & build via Visual Studio ARM64 prompt:" -ForegroundColor Cyan
-    Write-Host '  cmake --preset arm64-release'
-    Write-Host '  cmake --build build/arm64-release --parallel'
-    Write-Host '  ctest --test-dir build/arm64-release --output-on-failure'
+    Write-Host "`nAll dependencies verified!" -ForegroundColor Cyan
+    if ($Arch -in @("arm64", "all")) {
+        Write-Host "  ARM64 (via vcvarsarm64.bat):" -ForegroundColor Cyan
+        Write-Host '    cmake --preset arm64-release'
+        Write-Host '    cmake --build build/arm64-release --parallel'
+        Write-Host '    ctest --test-dir build/arm64-release --output-on-failure'
+    }
+    if ($Arch -in @("x64", "all")) {
+        Write-Host "  x64 (via vcvars64.bat):" -ForegroundColor Cyan
+        Write-Host '    cmake --preset x64-release'
+        Write-Host '    cmake --build build/x64-release --parallel'
+        Write-Host '    ctest --test-dir build/x64-release --output-on-failure'
+    }
 }

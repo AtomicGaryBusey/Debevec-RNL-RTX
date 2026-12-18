@@ -73,8 +73,9 @@ bool NrcCache::init(const VkContext& ctx, const std::string& shaderDir, std::str
         return true;
     }
 
-    // Query hardware byte sizes for Host RowMajor -> TrainingOptimal -> InferencingOptimal
-    size_t hostOff = 0, trainOff = 0, inferOff = 0;
+    // Query hardware byte sizes for Host RowMajor -> TrainingOptimal -> InferencingOptimal (FP16 & optional FP8 E4M3)
+    size_t hostOff = 0, trainOff = 0, inferOff = 0, inferFp8Off = 0;
+    bool fp8Ok = ctx.caps.hasCoopVecFp8;
     for (uint32_t l = 0; l < kTransitions; ++l) {
         LayerSizes& ls = layers_[l];
         ls.inputs = (l == 0) ? kInputs : kHidden;
@@ -82,7 +83,7 @@ bool NrcCache::init(const VkContext& ctx, const std::string& shaderDir, std::str
         ls.hostWeightBytes = size_t(ls.inputs) * ls.outputs * sizeof(uint16_t);
         ls.biasBytes = size_t(ls.outputs) * sizeof(uint16_t);
 
-        auto queryMatrixSz = [&](VkCooperativeVectorMatrixLayoutNV dstLayout) -> size_t {
+        auto queryMatrixSz = [&](VkCooperativeVectorMatrixLayoutNV dstLayout, VkComponentTypeKHR dstComp) -> size_t {
             size_t sz = 0;
             VkConvertCooperativeVectorMatrixInfoNV ci{VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV};
             ci.srcSize = ls.hostWeightBytes;
@@ -90,7 +91,7 @@ bool NrcCache::init(const VkContext& ctx, const std::string& shaderDir, std::str
             ci.pDstSize = &sz;
             ci.dstData.hostAddress = nullptr;
             ci.srcComponentType = VK_COMPONENT_TYPE_FLOAT16_KHR;
-            ci.dstComponentType = VK_COMPONENT_TYPE_FLOAT16_KHR;
+            ci.dstComponentType = dstComp;
             ci.numRows = ls.outputs;
             ci.numColumns = ls.inputs;
             ci.srcLayout = VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_NV;
@@ -101,11 +102,17 @@ bool NrcCache::init(const VkContext& ctx, const std::string& shaderDir, std::str
             return sz;
         };
 
-        ls.trainWeightBytes = queryMatrixSz(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_NV);
-        ls.inferWeightBytes = queryMatrixSz(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV);
+        ls.trainWeightBytes = queryMatrixSz(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_NV, VK_COMPONENT_TYPE_FLOAT16_KHR);
+        ls.inferWeightBytes = queryMatrixSz(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV, VK_COMPONENT_TYPE_FLOAT16_KHR);
         if (ls.trainWeightBytes == 0 || ls.inferWeightBytes == 0) {
             if (err) *err = "vkConvertCooperativeVectorMatrixNV size query failed";
             return false;
+        }
+        if (fp8Ok) {
+            ls.inferFp8WeightBytes = queryMatrixSz(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV, VK_COMPONENT_TYPE_FLOAT_E4M3_NV);
+            if (ls.inferFp8WeightBytes == 0) {
+                fp8Ok = false;
+            }
         }
 
         hostOff = alignTo64(hostOff);
@@ -129,20 +136,36 @@ bool NrcCache::init(const VkContext& ctx, const std::string& shaderDir, std::str
         ls.inferBiasOff = uint32_t(inferOff);
         inferOff += ls.biasBytes;
 
+        if (fp8Ok) {
+            inferFp8Off = alignTo64(inferFp8Off);
+            ls.inferFp8WeightOff = uint32_t(inferFp8Off);
+            inferFp8Off += ls.inferFp8WeightBytes;
+            inferFp8Off = alignTo64(inferFp8Off);
+            ls.inferFp8BiasOff = uint32_t(inferFp8Off);
+            inferFp8Off += ls.biasBytes;
+            inferFp8WeightOffsets_[l] = ls.inferFp8WeightOff;
+            inferFp8BiasOffsets_[l] = ls.inferFp8BiasOff;
+        }
+
         trainWeightOffsets_[l] = ls.trainWeightOff;
         trainBiasOffsets_[l] = ls.trainBiasOff;
         inferWeightOffsets_[l] = ls.inferWeightOff;
         inferBiasOffsets_[l] = ls.inferBiasOff;
     }
 
+    fp8Supported_ = fp8Ok;
     trainTotalBytes_ = alignTo64(trainOff);
     inferTotalBytes_ = alignTo64(inferOff);
+    inferFp8TotalBytes_ = fp8Supported_ ? alignTo64(inferFp8Off) : 0;
     trainTotalHalfCount_ = uint32_t(trainTotalBytes_ / sizeof(uint16_t));
 
     VkBufferUsageFlags rwFlags = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     weightsTrainBuf_ = ctx.createBuffer(trainTotalBytes_, rwFlags, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
     gradsTrainBuf_ = ctx.createBuffer(trainTotalBytes_, rwFlags, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
     weightsInferBuf_ = ctx.createBuffer(inferTotalBytes_, rwFlags, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    if (fp8Supported_) {
+        weightsInferFp8Buf_ = ctx.createBuffer(inferFp8TotalBytes_, rwFlags, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    }
 
     VkDeviceSize fp32Bytes = VkDeviceSize(trainTotalHalfCount_) * sizeof(float);
     weightsMasterFp32Buf_ = ctx.createBuffer(fp32Bytes, rwFlags, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
@@ -288,6 +311,7 @@ void NrcCache::resetWeights(const VkContext& ctx, uint32_t seed) {
 
     std::vector<uint8_t> trainCpu(trainTotalBytes_, 0);
     std::vector<uint8_t> inferCpu(inferTotalBytes_, 0);
+    std::vector<uint8_t> inferFp8Cpu(fp8Supported_ ? inferFp8TotalBytes_ : 0, 0);
 
     for (uint32_t l = 0; l < kTransitions; ++l) {
         const auto& ls = layers_[l];
@@ -299,7 +323,7 @@ void NrcCache::resetWeights(const VkContext& ctx, uint32_t seed) {
         float bk = (l == kTransitions - 1) ? 0.05f : 0.0f;
         for (size_t i = 0; i < b16.size(); ++i) b16[i] = float32ToFp16Bits(bk);
 
-        auto convertToCpu = [&](VkCooperativeVectorMatrixLayoutNV dstLayout, void* dstPtr, size_t dstSz) {
+        auto convertToCpu = [&](VkCooperativeVectorMatrixLayoutNV dstLayout, VkComponentTypeKHR dstComp, void* dstPtr, size_t dstSz) {
             size_t sz = dstSz;
             VkConvertCooperativeVectorMatrixInfoNV ci{VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV};
             ci.srcSize = ls.hostWeightBytes;
@@ -307,7 +331,7 @@ void NrcCache::resetWeights(const VkContext& ctx, uint32_t seed) {
             ci.pDstSize = &sz;
             ci.dstData.hostAddress = dstPtr;
             ci.srcComponentType = VK_COMPONENT_TYPE_FLOAT16_KHR;
-            ci.dstComponentType = VK_COMPONENT_TYPE_FLOAT16_KHR;
+            ci.dstComponentType = dstComp;
             ci.numRows = ls.outputs;
             ci.numColumns = ls.inputs;
             ci.srcLayout = VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_ROW_MAJOR_NV;
@@ -316,15 +340,22 @@ void NrcCache::resetWeights(const VkContext& ctx, uint32_t seed) {
             ci.dstStride = 0;
             pfnConvert(ctx.device, &ci);
         };
-        convertToCpu(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_NV, trainCpu.data() + ls.trainWeightOff, ls.trainWeightBytes);
-        convertToCpu(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV, inferCpu.data() + ls.inferWeightOff, ls.inferWeightBytes);
+        convertToCpu(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_NV, VK_COMPONENT_TYPE_FLOAT16_KHR, trainCpu.data() + ls.trainWeightOff, ls.trainWeightBytes);
+        convertToCpu(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV, VK_COMPONENT_TYPE_FLOAT16_KHR, inferCpu.data() + ls.inferWeightOff, ls.inferWeightBytes);
 
         std::memcpy(trainCpu.data() + ls.trainBiasOff, b16.data(), ls.biasBytes);
         std::memcpy(inferCpu.data() + ls.inferBiasOff, b16.data(), ls.biasBytes);
+        if (fp8Supported_) {
+            convertToCpu(VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV, VK_COMPONENT_TYPE_FLOAT_E4M3_NV, inferFp8Cpu.data() + ls.inferFp8WeightOff, ls.inferFp8WeightBytes);
+            std::memcpy(inferFp8Cpu.data() + ls.inferFp8BiasOff, b16.data(), ls.biasBytes);
+        }
     }
 
     ctx.uploadBufferData(weightsTrainBuf_, trainCpu.data(), trainCpu.size());
     ctx.uploadBufferData(weightsInferBuf_, inferCpu.data(), inferCpu.size());
+    if (fp8Supported_) {
+        ctx.uploadBufferData(weightsInferFp8Buf_, inferFp8Cpu.data(), inferFp8Cpu.size());
+    }
     ctx.immediateSubmit([&](VkCommandBuffer cmd) {
         vkCmdFillBuffer(cmd, gradsTrainBuf_.buffer, 0, trainTotalBytes_, 0);
         vkCmdFillBuffer(cmd, weightsMasterFp32Buf_.buffer, 0, VkDeviceSize(trainTotalHalfCount_) * sizeof(float), 0);
@@ -420,6 +451,31 @@ void NrcCache::trainAndSyncInferWeights(const VkContext& ctx, VkCommandBuffer cm
             biasCopies[l] = {layers_[l].trainBiasOff, layers_[l].inferBiasOff, layers_[l].biasBytes};
         }
         vkCmdCopyBuffer(cmd, weightsTrainBuf_.buffer, weightsInferBuf_.buffer, kTransitions, biasCopies.data());
+
+        if (fp8Supported_) {
+            std::array<size_t, kTransitions> dstFp8Sizes{};
+            std::array<VkConvertCooperativeVectorMatrixInfoNV, kTransitions> fp8Convs{};
+            std::array<VkBufferCopy, kTransitions> fp8BiasCopies{};
+            for (uint32_t l = 0; l < kTransitions; ++l) {
+                const auto& ls = layers_[l];
+                dstFp8Sizes[l] = ls.inferFp8WeightBytes;
+                auto& ci = fp8Convs[l];
+                ci = {VK_STRUCTURE_TYPE_CONVERT_COOPERATIVE_VECTOR_MATRIX_INFO_NV};
+                ci.srcSize = ls.trainWeightBytes;
+                ci.srcData.deviceAddress = weightsTrainBuf_.deviceAddress + ls.trainWeightOff;
+                ci.pDstSize = &dstFp8Sizes[l];
+                ci.dstData.deviceAddress = weightsInferFp8Buf_.deviceAddress + ls.inferFp8WeightOff;
+                ci.srcComponentType = VK_COMPONENT_TYPE_FLOAT16_KHR;
+                ci.dstComponentType = VK_COMPONENT_TYPE_FLOAT_E4M3_NV;
+                ci.numRows = ls.outputs;
+                ci.numColumns = ls.inputs;
+                ci.srcLayout = VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_TRAINING_OPTIMAL_NV;
+                ci.dstLayout = VK_COOPERATIVE_VECTOR_MATRIX_LAYOUT_INFERENCING_OPTIMAL_NV;
+                fp8BiasCopies[l] = {ls.trainBiasOff, ls.inferFp8BiasOff, ls.biasBytes};
+            }
+            pfnCmdConvert(cmd, kTransitions, fp8Convs.data());
+            vkCmdCopyBuffer(cmd, weightsTrainBuf_.buffer, weightsInferFp8Buf_.buffer, kTransitions, fp8BiasCopies.data());
+        }
     }
 
     barrierCompute(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -430,6 +486,7 @@ void NrcCache::trainAndSyncInferWeights(const VkContext& ctx, VkCommandBuffer cm
 NrcStats NrcCache::queryStats(const VkContext& ctx) {
     NrcStats st{};
     st.enabled = supported_;
+    st.fp8Supported = fp8Supported_;
     st.stepCount = stepCount_;
     if (!supported_) return st;
 
@@ -479,6 +536,7 @@ void NrcCache::shutdown(const VkContext& ctx) {
     ctx.destroyBuffer(statsReadbackBuf_);
     ctx.destroyBuffer(countersBuf_);
     ctx.destroyBuffer(samplesBuf_);
+    ctx.destroyBuffer(weightsInferFp8Buf_);
     ctx.destroyBuffer(weightsInferBuf_);
     ctx.destroyBuffer(adamM2Buf_);
     ctx.destroyBuffer(adamM1Buf_);

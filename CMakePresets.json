@@ -17,12 +17,33 @@
         "VCPKG_TARGET_TRIPLET": "arm64-windows",
         "VCPKG_HOST_TRIPLET": "arm64-windows"
       }
+    },
+    {
+      "name": "x64-release",
+      "displayName": "Windows 11 x64 RelWithDebInfo",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/x64-release",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_TOOLCHAIN_FILE": "C:/vcpkg/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/x64-release/vcpkg_installed",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_HOST_TRIPLET": "x64-windows"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "arm64-release",
       "configurePreset": "arm64-release"
+    },
+    {
+      "name": "x64-release",
+      "configurePreset": "x64-release"
     }
   ]
 }

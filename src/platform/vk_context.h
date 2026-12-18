@@ -64,6 +64,14 @@ struct VkCapabilitiesSummary {
     bool hasPtlas = false;
     bool hasCoopVec = false;
     bool hasCoopVecTraining = false;
+    bool hasCoopVecFp8 = false;
+    bool hasMotionBlur = false;
+    bool hasRtMaint1 = false;
+    bool hasTraceRaysIndirect2 = false;
+    bool hasShaderAtomicFloat = false;
+    bool hasPresentWait2 = false;
+    bool hasPresentMetering = false;
+    bool hasAv1QuantMap = false;
     bool hasSerNv = false;
     bool hasUnifiedImageLayouts = false;
     bool hasAv1Encode = false;
@@ -73,8 +81,15 @@ struct VkCapabilitiesSummary {
     bool streamlineLoaded = false;
     bool dlssLoaded = false;
     bool dlssRrLoaded = false;
+    bool dlssGSupported = false;
     bool dlssGLoaded = false;
     bool reflexLoaded = false;
+    bool deepDvcLoaded = false;
+    uint32_t dlssGMaxFramesToGen = 3;
+    int32_t av1QuantMapMinDelta = 0;
+    int32_t av1QuantMapMaxDelta = 0;
+    uint32_t av1QuantMapTexelW = 0;
+    uint32_t av1QuantMapTexelH = 0;
     uint32_t memTypeDeviceLocal = UINT32_MAX;
     uint32_t memTypeHostUpload = UINT32_MAX;
     uint32_t memTypeHostCached = UINT32_MAX;
@@ -91,6 +106,7 @@ struct VkContextInitDesc {
     bool fullscreen = false;
     bool preferHdr = false;
     bool preferHdr10Pq = false;
+    bool startWithDlssG = false;
     uint32_t windowWidth = 1280;
     uint32_t windowHeight = 820;
     const char* windowTitle = "Rendering with Natural Light (RNL) - RTX (Blackwell ARM64)";
@@ -109,6 +125,8 @@ public:
 
     bool createOrRecreateSwapchain(uint32_t width, uint32_t height, bool preferHdr = true, bool preferHdr10Pq = false);
     void destroySwapchain();
+    bool setDlssGFeatureLoaded(bool enable);
+    void waitForPresent2(uint64_t presentId, uint64_t timeoutNs = 1000000000ULL) const;
     bool setFullscreen(bool enable);
     bool isFullscreen() const { return fullscreen_; }
 
@@ -193,6 +211,7 @@ public:
     VkFence immediateFence = VK_NULL_HANDLE;
 
     VkCapabilitiesSummary caps{};
+    bool swapchainPresentWait2Active = false;
     bool validationActive = false;
     uint32_t validationErrorCount = 0;
 

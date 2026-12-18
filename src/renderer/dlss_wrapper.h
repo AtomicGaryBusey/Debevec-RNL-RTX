@@ -30,6 +30,22 @@ struct DlssRrInputs {
     const AllocatedImage* reactiveMask = nullptr;
 };
 
+struct DlssGConfig {
+    bool enable = false;
+    uint32_t numFramesToGen = 1;
+    uint32_t swapW = 0;
+    uint32_t swapH = 0;
+    uint32_t renderW = 0;
+    uint32_t renderH = 0;
+    uint32_t backBufferCount = 3;
+    uint32_t swapFmt = 0;
+    uint32_t mvecFmt = 0;
+    uint32_t depthFmt = 0;
+    uint32_t hudLessFmt = 0;
+    uint32_t uiFmt = 0;
+    bool enableUiRecomp = true;
+};
+
 struct ReflexTelemetry {
     bool available = false;
     uint32_t gpuActiveRenderUs = 0;
@@ -42,10 +58,16 @@ public:
     bool init(const VkContext& ctx);
     void shutdown();
 
+    bool isStreamlineActive() const { return streamlineActive_; }
     bool hasDlssRr() const { return dlssRrAvailable_; }
     bool hasDlss() const { return dlssAvailable_; }
     bool hasDlssG() const { return dlssGAvailable_; }
     bool hasReflex() const { return reflexAvailable_; }
+    bool hasDeepDvc() const { return deepDvcAvailable_; }
+    uint32_t dlssGMaxFramesToGen() const { return dlssGMaxFramesToGen_; }
+    uint32_t dlssGMinWidthOrHeight() const { return dlssGMinDim_; }
+    uint32_t dlssGStatus() const { return dlssGLastStatus_; }
+    void resetReflexCache() { lastReflexMode_ = 0xFFFFFFFFu; }
 
     uint32_t resolveSupportedMode(
         uint32_t outputWidth,
@@ -97,15 +119,30 @@ public:
         const AllocatedImage& linearDepth,
         const AllocatedImage& motionVectors);
 
-    void updateDlssG(
-        bool enable,
-        uint32_t numFramesToGen,
+    bool updateDlssG(const DlssGConfig& cfg);
+
+    bool tagDlssGBuffers(
+        VkCommandBuffer cmd,
+        uint32_t renderW,
+        uint32_t renderH,
         uint32_t swapW,
         uint32_t swapH,
-        uint32_t backBufferCount,
-        uint32_t swapFmt,
-        uint32_t mvecFmt,
-        uint32_t depthFmt);
+        const AllocatedImage& mvec,
+        const AllocatedImage& ndcDepth,
+        const AllocatedImage& hudLessColor,
+        const AllocatedImage* uiColorAlpha);
+
+    void freeDlssGResources();
+
+    bool evaluateDeepDVC(
+        VkCommandBuffer cmd,
+        uint32_t width,
+        uint32_t height,
+        const AllocatedImage& sdrColorInOut,
+        float intensity,
+        float saturationBoost);
+
+    void freeDeepDVCResources();
 
     ReflexTelemetry queryReflexTelemetry() const;
 
@@ -115,6 +152,10 @@ private:
     bool dlssRrAvailable_ = false;
     bool dlssGAvailable_ = false;
     bool reflexAvailable_ = false;
+    bool deepDvcAvailable_ = false;
+    uint32_t dlssGMaxFramesToGen_ = 3;
+    uint32_t dlssGMinDim_ = 300;
+    uint32_t dlssGLastStatus_ = 0;
 
     sl::FrameToken* currentToken_ = nullptr;
     uint32_t lastReflexMode_ = 0xFFFFFFFFu;
