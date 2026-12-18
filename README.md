@@ -106,6 +106,32 @@ ctest --test-dir build/arm64-release --output-on-failure
 
 ---
 
+## Running the App
+
+CMake automatically compiles all `.spv` shaders to `build\arm64-release\shaders\` and stages Streamline ARM64, FFmpeg, and vcpkg runtime DLLs next to `debevec_rtx.exe`.
+
+- **Interactive launch (starts in Tier 1 Reference Parity; matches current Windows 11 HDR state):**
+  ```powershell
+  .\build\arm64-release\debevec_rtx.exe
+  ```
+- **Interactive Tier 3 Fullscreen HDR Showcase (auto-enables Windows 11 OS HDR and restores it on exit):**
+  ```powershell
+  .\build\arm64-release\debevec_rtx.exe --tier 3 --hdr --sync-os-hdr --fullscreen
+  ```
+  Use `1`/`2`/`3` to switch tiers live, `F10` to toggle HDR (`scRGB-16F` or `--hdr10` PQ <-> `SDR-8U`), `F11` / `Alt+Enter` for fullscreen, `H` to toggle the UI, and the **Fill** button in Tier 2/3 to match your display resolution.
+- **Headless 1998 Reference Parity render + optional verification against original RNL reference screenshot:**
+  ```powershell
+  .\build\arm64-release\debevec_rtx.exe --headless --tier 1 --frame 2621 --spp 64 --dump-final rnl_ref_2621.png --dump-raw rnl_raw_2621.hdr
+  python .\tools\verify_render.py --render rnl_ref_2621.png --reference .\rnl_reference\step8e.jpg
+  ```
+- **Hardware Queue 4 AV1 HDR10 Export (`BT.2020` / `ST.2084` `.mkv`):**
+  ```powershell
+  .\build\arm64-release\debevec_rtx.exe --tier 3 --res 1920x1080 --export-av1 rnl_tier3_hdr10.mkv --export-range 2500:120 --hdr-nits 1000
+  python .\tools\verify_video.py --video rnl_tier3_hdr10.mkv --min-frames 120
+  ```
+
+---
+
 ## License & Third-Party Notices
 
 - **This Port (`src/`, `shaders/`, `tests/`, `tools/`, `scripts/`, CMake build scripts):** Licensed under the [MIT License](LICENSE).
