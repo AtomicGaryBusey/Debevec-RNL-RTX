@@ -10,10 +10,13 @@ Native **Windows 11 ARM64 + NVIDIA Blackwell** Vulkan 1.4 ray-tracing port of **
 
 - **Project Site:** [Rendering with Natural Light](https://www.pauldebevec.com/RNL/) (`https://www.pauldebevec.com/RNL/`)
 - **Original Scene & Code:** [Rendering with Natural Light Source Files](https://www.pauldebevec.com/RNL/Source/) (`https://www.pauldebevec.com/RNL/Source/`)
+- **Light Probe Gallery:** [Light Probe Image Gallery](https://www.pauldebevec.com/Probes/) (`https://www.pauldebevec.com/Probes/`)
 
-*Rendering with Natural Light* (**RNL**) was created by **Paul E. Debevec** and presented at the **SIGGRAPH 1998 Electronic Theater** in Orlando, Florida. Rendered originally using Greg Ward's **Radiance** simulation package, RNL demonstrated illuminating synthetic objects entirely with **Image-Based Lighting (IBL)** captured via **High Dynamic Range (HDR) Photography** (the UC Berkeley Eucalyptus Grove light probe, `rnl_probe.hdr`).
+*Rendering with Natural Light* (**RNL**) was created by **Paul E. Debevec** (with RNL contributors **Kevin Deus**, **Tim Hawkins**, **Gregory Chew**, **David Metzger**, **Hal Wasserman**, and **Chris Wright**) and presented at the **SIGGRAPH 1998 Electronic Theater** in Orlando, Florida. Rendered originally using Greg Ward's **Radiance** simulation package, RNL demonstrated illuminating synthetic objects entirely with **Image-Based Lighting (IBL)** captured via **High Dynamic Range (HDR) Photography** (the UC Berkeley Eucalyptus Grove light probe, `rnl_probe.hdr`):
 
-This repository contains only the Vulkan 1.4 / Slang / NVIDIA RTX port (`src/`, `shaders/`, `tests/`, `tools/`, `scripts/`). The original RNL scene files (`rnl_scene.rad`, `anim.vf`, `optrad`, `angmap.cal`, `texmap0.cal`, `gensup1.sh`, `gensup1a.sh`, `rnl_probe.hdr`, `marble.hdr`, `credits.tif`, `pflare.c`) are **not** re-hosted here; [`scripts/setup_deps.ps1`](scripts/setup_deps.ps1) downloads them directly from Paul E. Debevec's official RNL Source page.
+> Paul Debevec. *"Rendering Synthetic Objects into Real Scenes: Bridging Traditional and Image-Based Graphics with Global Illumination and High Dynamic Range Photography,"* Proceedings of SIGGRAPH 98, pp. 189–198 (July 1998, Orlando, Florida).
+
+This repository contains **only** the new Vulkan 1.4 / Slang / NVIDIA RTX port code (`src/`, `shaders/`, `tests/`, `tools/`, `scripts/`). The original RNL scene files (`rnl_scene.rad`, `anim.vf`, `optrad`, `angmap.cal`, `texmap0.cal`, `gensup1.sh`, `gensup1a.sh`, `rnl_probe.hdr`, `marble.hdr`, `credits.tif`, `pflare.c`) are **not** re-hosted or redistributed here; [`scripts/setup_deps.ps1`](scripts/setup_deps.ps1) downloads them directly from Paul E. Debevec's official RNL Source page for local educational/research rendering.
 
 ---
 
@@ -103,8 +106,12 @@ ctest --test-dir build/arm64-release --output-on-failure
 
 ---
 
-## Third-Party Acknowledgments
+## License & Third-Party Notices
 
-- **Rendering with Natural Light (RNL)** scene assets, Radiance parameters, camera path, light probe (`rnl_probe.hdr`), marble texture, and `pflare` optical blur reference — **Paul E. Debevec** ([RNL Home](https://www.pauldebevec.com/RNL/) | [RNL Source Files](https://www.pauldebevec.com/RNL/Source/)). `pflare.c` Copyright (c) 1998 Regents of the University of California.
+- **This Port (`src/`, `shaders/`, `tests/`, `tools/`, `scripts/`, CMake build scripts):** Licensed under the [MIT License](LICENSE).
+- **Original *Rendering with Natural Light* (RNL) Assets (not included in this repository):**
+  - RNL scene files, textures, animation viewfiles, and light probe (`rnl_probe.hdr`) are hosted separately at [Rendering with Natural Light Source Files](https://www.pauldebevec.com/RNL/Source/) without a formal open-source license grant; all upstream rights remain with **Paul E. Debevec**.
+  - On the [Light Probe Image Gallery](https://www.pauldebevec.com/Probes/), Paul Debevec notes: *"Images Copyright © 1998, 1999 Paul Debevec. If you'd like to use them, let us know!"* (`paul@debevec.org`). Please respect non-commercial, academic, and research norms and contact Paul Debevec directly for any other use or permission.
+  - `rnl_source/pflare.c` is `Copyright (c) 1998 Regents of the University of California` (Paul Debevec's modified Radiance `psum.c`). The shader [`shaders/post/pflare_ref.slang`](shaders/post/pflare_ref.slang) is an independent GPU implementation referencing the published optical algorithm.
 - **Dear ImGui** Vulkan backend adaptation ([`imgui_impl_vulkan.cpp`](third_party/imgui_backends/imgui_impl_vulkan.cpp)) — Omar Cornut & contributors (MIT License), built with `IMGUI_IMPL_VULKAN_USE_VOLK`.
-- **NVIDIA RTXNS** (`third_party/rtxns`, pinned commit `cf17371cd6bf5bfa90f825f95549489ad4e3d141`), **NVIDIA Streamline SDK**, **Shader Slang**, **Vulkan SDK**, **FFmpeg**, **Volk**, **VMA**, **GLFW**, **GLM**, **libtiff**, **tinyexr**, **nlohmann/json**, **stb**, and **GoogleTest** per their respective upstream licenses.
+- **External SDKs & Libraries:** **NVIDIA RTXNS** (`third_party/rtxns`, pinned commit `cf17371cd6bf5bfa90f825f95549489ad4e3d141`, NVIDIA RTX SDKs License), **NVIDIA Streamline SDK** (`2.14.16`), **Shader Slang** (`2026.24.1`), **Vulkan SDK**, **FFmpeg**, **Volk**, **VMA**, **GLFW**, **GLM**, **libtiff**, **tinyexr**, **nlohmann/json**, **stb**, and **GoogleTest** remain governed by their respective upstream licenses.
