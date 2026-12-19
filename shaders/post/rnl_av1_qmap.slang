@@ -12,6 +12,7 @@ struct Av1QMapPush
     float creditsAlpha;
     uint creditsW;
     uint creditsH;
+    float exposureScale;
 };
 [[vk::push_constant]] ConstantBuffer<Av1QMapPush> pc;
 
@@ -36,15 +37,17 @@ int computeTexelDelta(uint qx, uint qy)
         {
             uint px = min(pc.width - 1u, qx * pc.texelW + (sx * pc.texelW + pc.texelW / 2u) / 3u);
             uint py = min(pc.height - 1u, qy * pc.texelH + (sy * pc.texelH + pc.texelH / 2u) / 3u);
-            float3 c = max(float3(0, 0, 0), gHdrLinear.Load(int3(px, py, 0)).rgb);
+            float3 c = max(float3(0, 0, 0), gHdrLinear.Load(int3(px, py, 0)).rgb * pc.exposureScale);
             float lum = 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
             minLum = min(minLum, lum);
             maxLum = max(maxLum, lum);
             peakSpark = max(peakSpark, lum);
 
-            if (pc.creditsAlpha > 1e-3f && px < pc.creditsW && py < pc.creditsH)
+            if (pc.creditsAlpha > 1e-3f && pc.creditsW > 0u && pc.creditsH > 0u)
             {
-                float4 cr = gCredits.Load(int3(px, py, 0));
+                uint cpx = min(pc.creditsW - 1u, uint(((float(px) + 0.5f) / float(max(1u, pc.width))) * float(pc.creditsW)));
+                uint cpy = min(pc.creditsH - 1u, uint(((float(py) + 0.5f) / float(max(1u, pc.height))) * float(pc.creditsH)));
+                float4 cr = gCredits.Load(int3(cpx, cpy, 0));
                 crMask = max(crMask, max(cr.r, max(cr.g, cr.b)) * pc.creditsAlpha);
             }
         }

@@ -6,6 +6,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -103,11 +107,18 @@ TEST(RnlSceneTest, RadParserGenWormGenBoxSeparation) {
 
     // Verify no NaNs or zero-radius LSS segments or degenerate triangle normals
     for (const auto& s : scene.lssSegments) {
-        EXPECT_TRUE(std::isfinite(s.p0[0]) && std::isfinite(s.p1[0]));
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_TRUE(std::isfinite(s.p0[c]) && std::isfinite(s.p1[c]));
+        }
         EXPECT_GT(s.r0, 0.0f);
         EXPECT_GT(s.r1, 0.0f);
     }
+    for (const auto& sp : scene.spheres) {
+        for (int c = 0; c < 3; ++c) EXPECT_TRUE(std::isfinite(sp.center[c]));
+        EXPECT_GT(sp.radius, 0.0f);
+    }
     for (const auto& v : scene.triVertices) {
+        for (int c = 0; c < 3; ++c) EXPECT_TRUE(std::isfinite(v.pos[c]) && std::isfinite(v.normal[c]));
         float nlen = std::sqrt(v.normal[0]*v.normal[0] + v.normal[1]*v.normal[1] + v.normal[2]*v.normal[2]);
         EXPECT_NEAR(nlen, 1.0f, 1e-4f);
     }
@@ -164,4 +175,92 @@ TEST(RnlSceneTest, AssetsHdrProbeMarbleAndCreditsTiff) {
     ASSERT_TRUE(rnl::loadTiffRgba8(std::string(RNL_SOURCE_DIR) + "/credits.tif", credits, &err)) << err;
     EXPECT_EQ(credits.width, 640);
     EXPECT_EQ(credits.height, 480);
+}
+
+TEST(RnlSceneTest, NegativeMalformedRgbeRadAndOptradSafety) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path tmpDir = fs::temp_directory_path() / "debevec_rnl_parser_tests";
+    fs::create_directories(tmpDir, ec);
+
+    // 1. Crafted old-RLE .hdr triggering signed rshift overflow / heap underflow (C15)
+    {
+        fs::path badHdr = tmpDir / "bad_rle_rshift.hdr";
+        std::ofstream ofs(badHdr, std::ios::binary);
+        const char* hdr = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 16\n";
+        ofs.write(hdr, std::strlen(hdr));
+        // Seed one valid pixel, then 5 consecutive old-RLE (1, 1, 1, 0x80) run packets
+        const uint8_t payload[] = {
+            128, 128, 128, 128,
+            1, 1, 1, 0x80,
+            1, 1, 1, 0x80,
+            1, 1, 1, 0x80,
+            1, 1, 1, 0x80,
+            1, 1, 1, 0x80,
+        };
+        ofs.write(reinterpret_cast<const char*>(payload), sizeof(payload));
+        ofs.close();
+
+        rnl::HdrImage img;
+        std::string err;
+        EXPECT_FALSE(rnl::loadRadianceHdr(badHdr.string(), img, &err));
+        fs::remove(badHdr, ec);
+    }
+
+    // 2. saveRadianceHdr / loadRadianceHdr with NaN/Inf sanitization + EXPOSURE= scaling (H25)
+    {
+        fs::path expHdr = tmpDir / "exposure_nan.hdr";
+        const float px[8] = {
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -5.0f, 1.0f,
+            2.0f, 4.0f, 8.0f, 1.0f
+        };
+        std::string err;
+        ASSERT_TRUE(rnl::saveRadianceHdr(expHdr.string(), 2, 1, px, 4, &err)) << err;
+        rnl::HdrImage loaded;
+        ASSERT_TRUE(rnl::loadRadianceHdr(expHdr.string(), loaded, &err)) << err;
+        ASSERT_EQ(loaded.rgba.size(), 8u);
+        for (float v : loaded.rgba) EXPECT_TRUE(std::isfinite(v));
+        EXPECT_NEAR(loaded.rgba[0], 0.0f, 1e-4f);
+        EXPECT_NEAR(loaded.rgba[1], 0.0f, 1e-4f);
+        EXPECT_NEAR(loaded.rgba[2], 0.0f, 1e-4f);
+        EXPECT_NEAR(loaded.rgba[4], 2.0f, 0.05f);
+        EXPECT_NEAR(loaded.rgba[5], 4.0f, 0.1f);
+        EXPECT_NEAR(loaded.rgba[6], 8.0f, 0.2f);
+        fs::remove(expHdr, ec);
+    }
+
+    // 3. Truncated / negative-count .rad file must return false cleanly without throwing or OOB (C15)
+    {
+        fs::path badDir = tmpDir / "bad_rad_scene";
+        fs::create_directories(badDir, ec);
+        std::ofstream ofs(badDir / "rnl_scene.rad");
+        ofs << "void plastic foo\n-3\n0\nnot_a_number\n";
+        ofs.close();
+
+        rnl::RnlScene badScene;
+        std::string err;
+        EXPECT_FALSE(rnl::loadRnlScene(badDir.string(), badScene, &err));
+        fs::remove_all(badDir, ec);
+    }
+
+    // 4. finalizeRadianceView with pixelAspect = 0.0 must not divide by zero (M14)
+    {
+        rnl::RnlOptrad opt{};
+        opt.xRes = 640;
+        opt.yRes = 480;
+        opt.pixelAspect = 0.0;
+        rnl::RnlView v{};
+        v.vd[2] = -1.0;
+        v.vu[1] = 1.0;
+        v.vh = 60.0;
+        v.vv = 45.0;
+        std::string err;
+        ASSERT_TRUE(rnl::finalizeRadianceView(v, opt, &err)) << err;
+        EXPECT_GT(v.refWidth, 0);
+        EXPECT_GT(v.refHeight, 0);
+    }
+
+    fs::remove_all(tmpDir, ec);
 }

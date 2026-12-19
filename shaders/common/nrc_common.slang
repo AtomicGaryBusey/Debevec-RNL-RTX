@@ -31,12 +31,12 @@ struct NrcTrainSample
 struct NrcCounters
 {
     uint sampleCount;
-    uint totalWeightHalfCount;
+    uint lossFixedSum;
     float lossSum;
     uint lossCount;
 };
 
-// Bounded [-1, 1] 32-feature encoding of world position (3 frequency octaves on [-4.5..4.5])
+// Bounded [-1, 1] 32-feature encoding of world position (3 frequency octaves covering pedestal/column + orbs)
 // plus normal, view direction, diffuse albedo, specular albedo, roughness, and material flag.
 CoopVec<half, kNrcInputNeurons> encodeNrcInput(
     float3 worldPos,
@@ -47,7 +47,7 @@ CoopVec<half, kNrcInputNeurons> encodeNrcInput(
     float roughness,
     float specFlag)
 {
-    float3 pNorm = saturate((worldPos - float3(-4.5f, -2.5f, -4.5f)) / float3(9.0f, 7.5f, 9.0f));
+    float3 pNorm = saturate((worldPos - float3(-4.5f, -18.5f, -4.5f)) / float3(9.0f, 23.5f, 9.0f));
     var outV = CoopVec<half, kNrcInputNeurons>(half(0.0));
     const float kPiNrc = 3.14159265f;
 
@@ -137,19 +137,22 @@ float3 evalNrcRadianceFp8(
 {
     var x = encodeNrcInput(worldPos, normal, viewDir, diffAlbedo, specAlbedo, roughness, specFlag);
 
+    var fp8Lo = CoopVec<half, kNrcHiddenNeurons>(half(-240.0));
+    var fp8Hi = CoopVec<half, kNrcHiddenNeurons>(half(240.0));
+
     var h0 = coopVecMatMulAdd<half, kNrcHiddenNeurons>(
         x, CoopVecComponentType::FloatE4M3,
         inferWeightsFp8Buf, weightOffsets[0], CoopVecComponentType::FloatE4M3,
         inferWeightsFp8Buf, biasOffsets[0], CoopVecComponentType::Float16,
         CoopVecMatrixLayout::InferencingOptimal, false, 0);
-    h0 = max(h0, h0 * half(0.01));
+    h0 = min(max(max(h0, h0 * half(0.01)), fp8Lo), fp8Hi);
 
     var h1 = coopVecMatMulAdd<half, kNrcHiddenNeurons>(
         h0, CoopVecComponentType::FloatE4M3,
         inferWeightsFp8Buf, weightOffsets[1], CoopVecComponentType::FloatE4M3,
         inferWeightsFp8Buf, biasOffsets[1], CoopVecComponentType::Float16,
         CoopVecMatrixLayout::InferencingOptimal, false, 0);
-    h1 = max(h1, h1 * half(0.01));
+    h1 = min(max(max(h1, h1 * half(0.01)), fp8Lo), fp8Hi);
 
     var y = coopVecMatMulAdd<half, kNrcOutputNeurons>(
         h1, CoopVecComponentType::FloatE4M3,

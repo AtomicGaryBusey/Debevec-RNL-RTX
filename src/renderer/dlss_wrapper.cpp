@@ -112,8 +112,19 @@ bool DlssWrapper::init(const VkContext& ctx) {
     reflexAvailable_ = ctx.caps.reflexLoaded;
     deepDvcAvailable_ = ctx.caps.deepDvcLoaded;
     dlssGMaxFramesToGen_ = std::max(1u, ctx.caps.dlssGMaxFramesToGen);
+    dlssGMinDim_ = 300;
+    dlssGLastStatus_ = 0;
     currentToken_ = nullptr;
     lastReflexMode_ = 0xFFFFFFFFu;
+    hasCachedDlssGCfg_ = false;
+    cachedDlssGCfg_ = {};
+    cachedDlssGResult_ = false;
+    cachedOutW_ = 0;
+    cachedOutH_ = 0;
+    cachedInMode_ = 0xFFFFFFFFu;
+    cachedUseRr_ = false;
+    cachedResolvedMode_ = 0u;
+    cachedOptimal_ = {};
     return streamlineActive_;
 }
 
@@ -126,6 +137,7 @@ void DlssWrapper::shutdown() {
         if (dlssGAvailable_) slFreeResources(sl::kFeatureDLSS_G, vp);
     }
     currentToken_ = nullptr;
+    hasCachedDlssGCfg_ = false;
     streamlineActive_ = false;
 }
 
@@ -241,8 +253,9 @@ sl::FrameToken* DlssWrapper::beginFrame(uint32_t frameId, bool enableReflex, boo
                     : ((desired == 2u) ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency);
             ro.frameLimitUs = 0;
             ro.useMarkersToOptimize = false;
-            slReflexSetOptions(ro);
-            lastReflexMode_ = desired;
+            if (slReflexSetOptions(ro) == sl::Result::eOk) {
+                lastReflexMode_ = desired;
+            }
         }
         if (enableReflex) {
             slReflexSleep(*currentToken_);
@@ -395,7 +408,8 @@ bool DlssWrapper::evaluateDlssRr(
     }
     if (in.reactiveMask) {
         rReactive = makeSlTextureResource(*in.reactiveMask);
-        tags.emplace_back(&rReactive, sl::kBufferTypeReactiveMaskHint, sl::ResourceLifecycle::eValidUntilEvaluate, &renderExt);
+        // Streamline's Vulkan sl.dlss_d binds kBufferTypeBiasCurrentColorHint (ignores kBufferTypeReactiveMaskHint)
+        tags.emplace_back(&rReactive, sl::kBufferTypeBiasCurrentColorHint, sl::ResourceLifecycle::eValidUntilEvaluate, &renderExt);
     }
 
     if (slSetTagForFrame(*currentToken_, vp, tags.data(), static_cast<uint32_t>(tags.size()), cmd) != sl::Result::eOk) {
@@ -489,7 +503,11 @@ bool DlssWrapper::updateDlssG(const DlssGConfig& cfg) {
     if (!streamlineActive_ || !dlssGAvailable_) return false;
     bool loaded = false;
     if (slIsFeatureLoaded(sl::kFeatureDLSS_G, loaded) != sl::Result::eOk || !loaded) {
+        hasCachedDlssGCfg_ = false;
         return false;
+    }
+    if (hasCachedDlssGCfg_ && cfg == cachedDlssGCfg_) {
+        return cachedDlssGResult_;
     }
 
     sl::ViewportHandle vp(viewportId_);
@@ -521,13 +539,18 @@ bool DlssWrapper::updateDlssG(const DlssGConfig& cfg) {
     opts.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
     opts.enableUserInterfaceRecomposition = (cfg.enableUiRecomp && cfg.uiFmt != 0) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
     if (slDLSSGSetOptions(vp, opts) != sl::Result::eOk) {
+        hasCachedDlssGCfg_ = false;
         return false;
     }
+    bool ok = resOk && cfg.enable;
     if (slDLSSGGetState(vp, state, &opts) == sl::Result::eOk) {
         dlssGLastStatus_ = static_cast<uint32_t>(state.status);
-        return (state.status == sl::DLSSGStatus::eOk) && resOk && cfg.enable;
+        ok = (state.status == sl::DLSSGStatus::eOk) && resOk && cfg.enable;
     }
-    return resOk && cfg.enable;
+    cachedDlssGCfg_ = cfg;
+    cachedDlssGResult_ = ok;
+    hasCachedDlssGCfg_ = true;
+    return ok;
 }
 
 bool DlssWrapper::tagDlssGBuffers(
@@ -564,6 +587,7 @@ bool DlssWrapper::tagDlssGBuffers(
 }
 
 void DlssWrapper::freeDlssGResources() {
+    hasCachedDlssGCfg_ = false;
     if (streamlineActive_ && dlssGAvailable_) {
         sl::ViewportHandle vp(viewportId_);
         slFreeResources(sl::kFeatureDLSS_G, vp);

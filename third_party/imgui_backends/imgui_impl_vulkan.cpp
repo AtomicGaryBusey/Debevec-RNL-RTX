@@ -1345,6 +1345,8 @@ void RnlImGui_Vulkan_RecreateMainPipelineWithFragShader(
     if (!bd)
         return;
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
+    if (v->Device != VK_NULL_HANDLE)
+        vkDeviceWaitIdle(v->Device);
     if (bd->ShaderModuleFrag != VK_NULL_HANDLE)
     {
         vkDestroyShaderModule(v->Device, bd->ShaderModuleFrag, v->Allocator);
@@ -1550,16 +1552,17 @@ void ImGui_ImplVulkan_SetMinImageCount(uint32_t min_image_count)
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     IM_ASSERT(min_image_count >= 2);
-    if (bd->VulkanInitInfo.MinImageCount == min_image_count)
+    if (bd->VulkanInitInfo.MinImageCount == min_image_count && bd->VulkanInitInfo.ImageCount == min_image_count)
         return;
 
-    IM_ASSERT(0); // FIXME-VIEWPORT: Unsupported. Need to recreate all swap chains!
+    IM_ASSERT(!(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable));
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
     VkResult err = vkDeviceWaitIdle(v->Device);
     check_vk_result(err);
     ImGui_ImplVulkanH_DestroyAllViewportsRenderBuffers(v->Device, v->Allocator);
 
     bd->VulkanInitInfo.MinImageCount = min_image_count;
+    bd->VulkanInitInfo.ImageCount = min_image_count;
 }
 
 // Register a texture by creating a descriptor

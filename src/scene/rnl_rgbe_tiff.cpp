@@ -23,20 +23,39 @@ inline void rgbeToRgb(const uint8_t rgbe[4], float outRgb[3]) {
 }
 
 inline void rgbToRgbe(const float rgb[3], uint8_t outRgbe[4]) {
-    float v = std::max({rgb[0], rgb[1], rgb[2]});
+    auto sanitize = [](float x) -> float {
+        if (!std::isfinite(x) || x <= 0.0f) return 0.0f;
+        return std::min(x, 1e30f);
+    };
+    float r = sanitize(rgb[0]);
+    float g = sanitize(rgb[1]);
+    float b = sanitize(rgb[2]);
+    float v = std::max({r, g, b});
     if (v < 1e-32f) {
         outRgbe[0] = outRgbe[1] = outRgbe[2] = outRgbe[3] = 0;
         return;
     }
     int e = 0;
     float m = std::frexp(v, &e) * 256.0f / v;
-    outRgbe[0] = static_cast<uint8_t>(std::clamp(rgb[0] * m, 0.0f, 255.0f));
-    outRgbe[1] = static_cast<uint8_t>(std::clamp(rgb[1] * m, 0.0f, 255.0f));
-    outRgbe[2] = static_cast<uint8_t>(std::clamp(rgb[2] * m, 0.0f, 255.0f));
+    outRgbe[0] = static_cast<uint8_t>(std::clamp(r * m, 0.0f, 255.0f));
+    outRgbe[1] = static_cast<uint8_t>(std::clamp(g * m, 0.0f, 255.0f));
+    outRgbe[2] = static_cast<uint8_t>(std::clamp(b * m, 0.0f, 255.0f));
     outRgbe[3] = static_cast<uint8_t>(std::clamp(e + 128, 0, 255));
 }
 
+bool readHeaderLine(FILE* fp, std::string& outLine) {
+    outLine.clear();
+    int ch = EOF;
+    while ((ch = std::fgetc(fp)) != EOF) {
+        if (ch == '\n') return true;
+        if (ch != '\r') outLine.push_back(static_cast<char>(ch));
+        if (outLine.size() > 65536u) return false;
+    }
+    return !outLine.empty();
+}
+
 bool readScanlineRle(FILE* fp, int width, uint8_t* scanline) {
+    if (width <= 0) return false;
     if (width < 8 || width > 0x7fff) {
         return std::fread(scanline, 4, static_cast<size_t>(width), fp) == static_cast<size_t>(width);
     }
@@ -46,20 +65,21 @@ bool readScanlineRle(FILE* fp, int width, uint8_t* scanline) {
         // Uncompressed / old RLE fallback: first pixel already in hdr
         std::memcpy(scanline, hdr, 4);
         int x = 1;
-        int rshift = 0;
+        uint32_t rshift = 0;
         while (x < width) {
             uint8_t px[4];
             if (std::fread(px, 1, 4, fp) != 4) return false;
             if (px[0] == 1 && px[1] == 1 && px[2] == 1) {
-                int run = static_cast<int>(px[3]) << rshift;
-                if (x == 0 || x + run > width) return false;
-                for (int i = 0; i < run; ++i) {
-                    std::memcpy(&scanline[(x + i) * 4], &scanline[(x - 1) * 4], 4);
+                if (rshift >= 24u || x <= 0) return false;
+                uint64_t run = static_cast<uint64_t>(px[3]) << rshift;
+                if (run == 0 || run > static_cast<uint64_t>(width - x)) return false;
+                for (uint64_t i = 0; i < run; ++i) {
+                    std::memcpy(&scanline[(size_t(x) + i) * 4], &scanline[(size_t(x) - 1u) * 4], 4);
                 }
-                x += run;
-                rshift += 8;
+                x += static_cast<int>(run);
+                rshift += 8u;
             } else {
-                std::memcpy(&scanline[x * 4], px, 4);
+                std::memcpy(&scanline[size_t(x) * 4], px, 4);
                 x++;
                 rshift = 0;
             }
@@ -108,19 +128,37 @@ bool loadRadianceHdr(const std::string& path, HdrImage& out, std::string* err) {
         return false;
     }
 
-    char line[512];
-    if (!std::fgets(line, sizeof(line), fp) || std::strncmp(line, "#?", 2) != 0) {
+    std::string line;
+    if (!readHeaderLine(fp, line) || line.size() < 2 || line.compare(0, 2, "#?") != 0) {
         std::fclose(fp);
         if (err) *err = "Missing Radiance #? magic header: " + path;
         return false;
     }
 
+    bool isXyze = false;
+    double exposure = 1.0;
     // Parse header until blank line
-    while (std::fgets(line, sizeof(line), fp)) {
-        if (line[0] == '\n' || (line[0] == '\r' && line[1] == '\n')) break;
+    while (readHeaderLine(fp, line)) {
+        if (line.empty()) break;
+        if (line.compare(0, 7, "FORMAT=") == 0) {
+            std::string fmt = line.substr(7);
+            if (fmt == "32-bit_rle_xyze") {
+                isXyze = true;
+            } else if (fmt != "32-bit_rle_rgbe") {
+                std::fclose(fp);
+                if (err) *err = "Unsupported Radiance HDR FORMAT=" + fmt + " in " + path;
+                return false;
+            }
+        } else if (line.compare(0, 9, "EXPOSURE=") == 0) {
+            char* endp = nullptr;
+            double ex = std::strtod(line.c_str() + 9, &endp);
+            if (endp != line.c_str() + 9 && std::isfinite(ex) && ex > 1e-12) {
+                exposure *= ex;
+            }
+        }
     }
 
-    if (!std::fgets(line, sizeof(line), fp)) {
+    if (!readHeaderLine(fp, line)) {
         std::fclose(fp);
         if (err) *err = "Missing resolution line in HDR: " + path;
         return false;
@@ -128,7 +166,9 @@ bool loadRadianceHdr(const std::string& path, HdrImage& out, std::string* err) {
 
     char yAxis = '-', xAxis = '+';
     int w = 0, h = 0;
-    if (std::sscanf(line, "%cY %d %cX %d", &yAxis, &h, &xAxis, &w) != 4 || w <= 0 || h <= 0) {
+    if (std::sscanf(line.c_str(), "%cY %d %cX %d", &yAxis, &h, &xAxis, &w) != 4 ||
+        (yAxis != '-' && yAxis != '+') || (xAxis != '-' && xAxis != '+') ||
+        w <= 0 || h <= 0 || w > 32768 || h > 32768) {
         std::fclose(fp);
         if (err) *err = std::string("Unsupported HDR orientation string: ") + line;
         return false;
@@ -138,6 +178,7 @@ bool loadRadianceHdr(const std::string& path, HdrImage& out, std::string* err) {
     out.height = h;
     out.rgba.resize(size_t(w) * size_t(h) * 4);
     out.rawRgbe.resize(size_t(w) * size_t(h) * 4);
+    const float invExp = static_cast<float>(1.0 / exposure);
 
     std::vector<uint8_t> scanline(size_t(w) * 4);
     for (int row = 0; row < h; ++row) {
@@ -152,11 +193,23 @@ bool loadRadianceHdr(const std::string& path, HdrImage& out, std::string* err) {
             size_t dstIdx = (size_t(dstY) * size_t(w) + size_t(dstX)) * 4;
             const uint8_t* src = &scanline[size_t(col) * 4];
             std::memcpy(&out.rawRgbe[dstIdx], src, 4);
-            float rgb[3];
-            rgbeToRgb(src, rgb);
-            out.rgba[dstIdx + 0] = rgb[0];
-            out.rgba[dstIdx + 1] = rgb[1];
-            out.rgba[dstIdx + 2] = rgb[2];
+            float c[3];
+            rgbeToRgb(src, c);
+            c[0] *= invExp;
+            c[1] *= invExp;
+            c[2] *= invExp;
+            if (isXyze) {
+                // CIE XYZ -> linear Rec.709 RGB
+                float r =  3.2404542f * c[0] - 1.5371385f * c[1] - 0.4985314f * c[2];
+                float g = -0.9692660f * c[0] + 1.8760108f * c[1] + 0.0415560f * c[2];
+                float b =  0.0556434f * c[0] - 0.2040259f * c[1] + 1.0572252f * c[2];
+                c[0] = std::max(0.0f, r);
+                c[1] = std::max(0.0f, g);
+                c[2] = std::max(0.0f, b);
+            }
+            out.rgba[dstIdx + 0] = c[0];
+            out.rgba[dstIdx + 1] = c[1];
+            out.rgba[dstIdx + 2] = c[2];
             out.rgba[dstIdx + 3] = 1.0f;
         }
     }
@@ -221,7 +274,11 @@ bool saveRadianceHdr(const std::string& path, int width, int height, const float
             }
         }
     }
-    std::fclose(fp);
+    bool writeErr = (std::ferror(fp) != 0);
+    if (std::fclose(fp) != 0 || writeErr) {
+        if (err) *err = "I/O error writing HDR file: " + path;
+        return false;
+    }
     return true;
 }
 

@@ -85,9 +85,10 @@ float3 lssNormal4(float3 p, float3 p0, float r0, float3 p1, float r1)
 
 float3 xformHeroAtTime(float3 p, float tRay)
 {
-    float a = lerp(gTier4.heroT.x, gTier4.heroT.z, tRay);
-    float l = lerp(gTier4.heroT.y, gTier4.heroT.w, tRay);
-    return xformHeroPos4(p, a, l);
+    // Match VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_MATRIX_MOTION_NV linear matrix interpolation
+    float3 p0 = xformHeroPos4(p, gTier4.heroT.x, gTier4.heroT.y);
+    float3 p1 = xformHeroPos4(p, gTier4.heroT.z, gTier4.heroT.w);
+    return lerp(p0, p1, saturate(tRay));
 }
 
 bool isStaticCornerSphere(uint sphereIdx)
@@ -166,7 +167,9 @@ HitInfo4 hitObjectToInfo4(HitObject ho, float3 origin, float3 dir, float tMax, f
             realIdx = gHeroSphereMap[primIdx];
             info.isHeroSphere = true;
         }
-        float3 wCenter = getSphereCenterAtTime(realIdx, tRay);
+        float3 wCenter = info.isHeroSphere
+            ? xformHeroAtTime(gSpheres[realIdx].center, tRay)
+            : gSpheres[realIdx].center;
         info.geomNormal = normalize(info.worldPos - wCenter);
         info.materialId = gSpheres[realIdx].materialId;
         info.sphereIdx = int(realIdx);
@@ -250,13 +253,22 @@ float3 sampleEnvImportanceDir4(inout uint seed, out float pdf)
 
     bool ok;
     float3 dLocal = probeUvTopDownToDir(uv, ok);
+    if (!ok)
+    {
+        float2 centerUv = float2((float(px) + 0.5f) / float(pw), (float(py) + 0.5f) / float(ph));
+        dLocal = probeUvTopDownToDir(centerUv, ok);
+    }
     pdf = max(1e-7f, gProbeAlias[chosen].pdf);
     return rotY4(dLocal, gTier4.optics.w);
 }
 
-float3 sampleWardGlossyDir4(float3 rd, float3 n, float roughness, inout uint seed)
+float3 sampleWardGlossyDir4(float3 rd, float3 n, float roughness, inout uint seed, out float weight)
 {
-    if (roughness <= 1e-4f) return normalize(reflect(rd, n));
+    if (roughness <= 1e-4f)
+    {
+        weight = 1.0f;
+        return normalize(reflect(rd, n));
+    }
     float alpha2 = roughness * roughness;
     float2 u = rand02(seed);
     float phi = 2.0f * kPi * u.x;
@@ -264,8 +276,18 @@ float3 sampleWardGlossyDir4(float3 rd, float3 n, float roughness, inout uint see
     float3 t, b;
     buildOrthonormalBasis(n, t, b);
     float3 h = normalize(n + d * (cos(phi) * t + sin(phi) * b));
+    float3 v = -rd;
+    float vh = dot(v, h);
+    float vn = max(1e-4f, dot(v, n));
     float3 refl = normalize(reflect(rd, h));
-    if (dot(refl, n) <= 1e-4f) refl = normalize(reflect(rd, n));
+    float ln = dot(refl, n);
+    if (vh <= 1e-5f || ln <= 1e-4f)
+    {
+        weight = 0.0f;
+        return refl;
+    }
+    float hn = max(0.0f, dot(h, n));
+    weight = clamp((vh * hn * hn * hn) / vn, 0.0f, 1.0f);
     return refl;
 }
 
@@ -278,9 +300,16 @@ uint computeSerKey4(HitObject ho, HitInfo4 hit)
     return (cls << 8) | ((hit.materialId & 0x3Fu) << 2) | primKind;
 }
 
+bool isPedestalTopSurface4(GpuMaterial mat, HitInfo4 h)
+{
+    return (mat.texture == TEX_MARBLE) && (h.geomNormal.y > 0.7f) &&
+           (h.worldPos.y > -0.10f) && (h.worldPos.y < 0.15f) &&
+           (abs(h.worldPos.x) < 3.98f) && (abs(h.worldPos.z) < 3.98f);
+}
+
 float3 samplePedestalCaustic4(float3 worldPos)
 {
-    if (abs(worldPos.x) >= 3.98f || abs(worldPos.z) >= 3.98f || worldPos.y <= -0.15f)
+    if (abs(worldPos.x) >= 3.98f || abs(worldPos.z) >= 3.98f || worldPos.y <= -0.10f || worldPos.y >= 0.15f)
         return float3(0.0f, 0.0f, 0.0f);
     float2 uv = (worldPos.xz + 4.0f) / 8.0f;
     return gCausticMap.SampleLevel(gLinearSamp, uv, 0.0f).rgb * gTier4.optics.y;
@@ -295,6 +324,14 @@ float4 mulSpectralRgb4(float4 curSpec, float3 linRgb, float4 lambdas, bool enSpe
 {
     return enSpec ? (curSpec * evalSpectralHero(gSpectralLut, gLinearSamp, linRgb, lambdas))
                   : float4(curSpec.xyz * linRgb, 0.0f);
+}
+
+float4 evalSpectralNee4(float4 curSpec, float3 diffWeight, float3 envRad, float scalarFactor, float4 lambdas, bool enSpec)
+{
+    if (!enSpec) return float4(curSpec.xyz * diffWeight * envRad * scalarFactor, 0.0f);
+    float4 sDiff = evalSpectralHero(gSpectralLut, gLinearSamp, diffWeight, lambdas);
+    float4 sEnv  = evalSpectralHero(gSpectralLut, gLinearSamp, envRad, lambdas);
+    return curSpec * sDiff * sEnv * scalarFactor;
 }
 
 float encodeNdcInvZ(float viewZ, float4 jitterNearFar)
@@ -329,7 +366,38 @@ void integrateEucalyptusMist(
     outTransmittance = 1.0f;
     if (fogDensity <= 1e-4f) return;
 
-    float traceDist = clamp(maxDist, 0.0f, 11.5f);
+    // Analytically intersect the fog cylinder (x^2 + z^2 <= 5.4^2, y in [-2.5, 6.0])
+    // so distant camera frames (r up to 19.4) still march cleanly through the eucalyptus mist.
+    float tMinCyl = 0.0f;
+    float tMaxCyl = maxDist;
+    const float kCylR = 5.4f;
+    float aXZ = dot(rd.xz, rd.xz);
+    if (aXZ > 1e-8f)
+    {
+        float bXZ = dot(ro.xz, rd.xz);
+        float cXZ = dot(ro.xz, ro.xz) - kCylR * kCylR;
+        float disc = bXZ * bXZ - aXZ * cXZ;
+        if (disc <= 0.0f) return;
+        float sq = sqrt(disc);
+        tMinCyl = max(tMinCyl, (-bXZ - sq) / aXZ);
+        tMaxCyl = min(tMaxCyl, (-bXZ + sq) / aXZ);
+    }
+    else if (dot(ro.xz, ro.xz) >= kCylR * kCylR)
+    {
+        return;
+    }
+    if (abs(rd.y) > 1e-6f)
+    {
+        float ty0 = (-2.5f - ro.y) / rd.y;
+        float ty1 = (6.0f - ro.y) / rd.y;
+        tMinCyl = max(tMinCyl, min(ty0, ty1));
+        tMaxCyl = min(tMaxCyl, max(ty0, ty1));
+    }
+    else if (ro.y < -2.5f || ro.y > 6.0f)
+    {
+        return;
+    }
+    float traceDist = tMaxCyl - tMinCyl;
     if (traceDist <= 0.05f) return;
 
     const uint kSteps = 6u;
@@ -339,7 +407,7 @@ void integrateEucalyptusMist(
 
     for (uint i = 0u; i < kSteps; ++i)
     {
-        float tMid = (float(i) + jitterOff) * ds;
+        float tMid = tMinCyl + (float(i) + jitterOff) * ds;
         float3 p = ro + rd * tMid;
 
         float yFalloff = exp(-max(0.0f, p.y + 0.35f) * 0.62f);
@@ -437,6 +505,7 @@ void rgTier4Ultra()
     float firstSpecHitDist = gParams.jitterNearFar.w;
     float reactiveMask = 0.0f;
     float adaptScore = 0.0f;
+    float3 gbPrevWorldPos = float3(0, 0, 0);
 
     if (!gbHit.hit || gbHit.isBoxEnv)
     {
@@ -482,7 +551,7 @@ void rgTier4Ultra()
             float sp;
             evalNormalBrdf(pMat, pCol, pDot, true, gDiffAlbedo, gSpecAlbedo, sp);
             gRough = (pMat.roughness > 0.0f) ? clamp(pMat.roughness, 0.04f, 0.95f) : ((pMat.specularity > 0.02f) ? 0.04f : 0.92f);
-            if (pMat.texture == TEX_MARBLE && length(samplePedestalCaustic4(gbHit.worldPos)) > 0.15f)
+            if (enCaustics && isPedestalTopSurface4(pMat, gbHit) && length(samplePedestalCaustic4(gbHit.worldPos)) > 0.15f)
             {
                 adaptScore = max(adaptScore, 0.65f);
                 reactiveMask = max(reactiveMask, 0.25f);
@@ -498,11 +567,13 @@ void rgTier4Ultra()
             reactiveMask = max(reactiveMask, 0.45f);
             adaptScore = max(adaptScore, 0.70f);
         }
+        gbPrevWorldPos = prevWorldPos;
 
+        float2 curJitUv = (float2(pix) + 0.5f + jitter) * gParams.invRenderSize;
         float2 surfPrevUv;
         float surfPrevZ;
         bool okPrev = projectWorldToUv(prevWorldPos, gParams.prevCamVp, gParams.prevCamVdir, gParams.prevCamHvec, gParams.prevCamVvec, surfPrevUv, surfPrevZ);
-        float2 surfMv = okPrev ? (surfPrevUv - curUv) : float2(0, 0);
+        float2 surfMv = okPrev ? (surfPrevUv - curJitUv) : float2(0, 0);
         finalMv = surfMv;
         firstSpecHitDist = gbHit.t;
 
@@ -541,7 +612,7 @@ void rgTier4Ultra()
     gOutAlbedo[pix] = float4(gDiffAlbedo, 1.0f);
     gOutSpecAlbedo[pix] = float4(gSpecAlbedo, 1.0f);
     gOutNormalRoughness[pix] = float4(gNorm, gRough);
-    gOutLinearDepth[pix] = gViewZ;
+    gOutLinearDepth[pix] = encodeDlssDepth(gViewZ, gParams.jitterNearFar, gParams.showcaseFlags);
     gOutNdcDepth[pix] = encodeNdcInvZ(gViewZ, gParams.jitterNearFar);
     gOutMotionVectors[pix] = finalMv;
     gOutSpecHitDist[pix] = firstSpecHitDist;
@@ -554,8 +625,10 @@ void rgTier4Ultra()
 
     if (enMotion && shutterSpeed > 0.01f)
     {
-        tRay = lerp(max(0.0f, 1.0f - shutterSpeed), 1.0f, rand01(seed));
-        float camShutterAlpha = 1.0f - shutterSpeed * (1.0f - tRay);
+        // motionTlas already spans [T - dt*shutterSpeed, T] over tRay in [0, 1]
+        float uShutter = rand01(seed);
+        tRay = uShutter;
+        float camShutterAlpha = lerp(saturate(1.0f - shutterSpeed), 1.0f, uShutter);
         computeCameraRayAtShutter(float2(pix) + 0.5f, jitter, camShutterAlpha, bRo, bRd);
         HitObject primaryHo = traceRayHitObj4(bRo, bRd, 1e-4f, 2000.0f, tRay);
         hit = hitObjectToInfo4(primaryHo, bRo, bRd, 2000.0f, tRay);
@@ -581,6 +654,9 @@ void rgTier4Ultra()
     float3 L = float3(0.0f, 0.0f, 0.0f);
     if (!hit.hit || hit.isBoxEnv)
     {
+        EnvReservoir erMiss;
+        erMiss.sampleDir = float3(0, 1, 0); erMiss.wSum = 0.0f; erMiss.targetPdf = 0.0f; erMiss.M = 0u; erMiss.hitDist = 0.0f; erMiss.pad = 0u;
+        gCurReservoirs[pixIdx] = erMiss;
         float3 envPt = hit.hit ? hit.worldPos : intersectBoxEnvPoint(bRo, bRd, gParams.boxEnvMin.xyz, gParams.boxEnvMax.xyz);
         L = sampleProbeShowcase4(envPt);
     }
@@ -603,16 +679,21 @@ void rgTier4Ultra()
         HitInfo4 curHit = hit;
         bool prevWasSpecularOrPrimary = true;
         bool skipBoxEnvDirect = false;
+        bool prevFromPedestalDiffuse = false;
+        bool pathIsPedestalCaustic = false;
         float prevBsdfPdf = 0.0f;
 
-        bool isTrainingPixel = enNrc &&
-            (((pix.x + gParams.showcaseTemporalId * 3u) & 7u) == 0u) &&
-            (((pix.y + gParams.showcaseTemporalId * 5u) & 7u) == 0u);
+        uint totalPx = max(1u, gParams.width * gParams.height);
+        uint trainStride = max(64u, (totalPx + kNrcMaxSamples - 1u) / kNrcMaxSamples);
+        uint trainTile = pixIdx / trainStride;
+        uint tilePick = pcgHash(trainTile ^ (gParams.showcaseTemporalId * 2654435761u)) % trainStride;
+        bool isTrainingPixel = enNrc && ((pixIdx - trainTile * trainStride) == tilePick);
         bool trainRecorded = false;
+        bool trainSuffixActive = false;
         NrcTrainSample trainSample;
         trainSample.valid = 0u;
-        float3 trainTpAtQuery = float3(1, 1, 1);
-        float3 LAtTrainQuery = float3(0, 0, 0);
+        float4 trainSuffixTp = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        float3 trainSuffixL = float3(0.0f, 0.0f, 0.0f);
 
         uint fp16WOff[3] = { gTier4.nrcWeightOffsets.x, gTier4.nrcWeightOffsets.y, gTier4.nrcWeightOffsets.z };
         uint fp16BOff[3] = { gTier4.nrcBiasOffsets.x, gTier4.nrcBiasOffsets.y, gTier4.nrcBiasOffsets.z };
@@ -663,29 +744,34 @@ void rgTier4Ultra()
                     if (enSpectral)
                     {
                         float4 transSpec = evalSpectralHero(gSpectralLut, gLinearSamp, trans, lambdas);
-                        specThroughput *= pow(clamp(transSpec, 1e-4f, 1.0f), curHit.t);
+                        float4 atten = pow(clamp(transSpec, 1e-4f, 1.0f), curHit.t);
+                        specThroughput *= atten;
+                        if (trainSuffixActive) trainSuffixTp *= atten;
                     }
                     else
                     {
-                        specThroughput.xyz *= pow(trans, curHit.t);
+                        float3 atten = pow(trans, curHit.t);
+                        specThroughput.xyz *= atten;
+                        if (trainSuffixActive) trainSuffixTp.xyz *= atten;
                     }
                 }
 
                 if (!curHit.hit || curHit.isBoxEnv)
                 {
-                    if (!skipBoxEnvDirect)
+                    if (!skipBoxEnvDirect && !(enCaustics && pathIsPedestalCaustic))
                     {
                         float3 envPos = curHit.hit ? curHit.worldPos : intersectBoxEnvPoint(curRo, curRd, gParams.boxEnvMin.xyz, gParams.boxEnvMax.xyz);
                         float3 envRad = sampleProbeShowcase4(envPos);
-                        if (prevWasSpecularOrPrimary)
+                        float misW = 1.0f;
+                        if (!prevWasSpecularOrPrimary)
                         {
-                            L += convertSpectral4(mulSpectralRgb4(specThroughput, envRad, lambdas, enSpectral), lambdas, enSpectral);
+                            float pdfLight = envPdfSolidAngle4(curRd);
+                            misW = (prevBsdfPdf * prevBsdfPdf) / max(1e-12f, prevBsdfPdf * prevBsdfPdf + pdfLight * pdfLight);
                         }
-                        else
+                        L += convertSpectral4(mulSpectralRgb4(specThroughput, envRad, lambdas, enSpectral), lambdas, enSpectral) * misW;
+                        if (trainSuffixActive)
                         {
-                            float pdfLight = envPdfSolidAngle4(normalize(envPos));
-                            float wBsdf = (prevBsdfPdf * prevBsdfPdf) / max(1e-12f, prevBsdfPdf * prevBsdfPdf + pdfLight * pdfLight);
-                            L += convertSpectral4(mulSpectralRgb4(specThroughput, envRad, lambdas, enSpectral), lambdas, enSpectral) * wBsdf;
+                            trainSuffixL += convertSpectral4(mulSpectralRgb4(trainSuffixTp, envRad, lambdas, enSpectral), lambdas, enSpectral) * misW;
                         }
                     }
                     break;
@@ -697,12 +783,16 @@ void rgTier4Ultra()
             if (mat.type == MAT_GLOW)
             {
                 L += convertSpectral4(mulSpectralRgb4(specThroughput, mat.color, lambdas, enSpectral), lambdas, enSpectral);
+                if (trainSuffixActive)
+                {
+                    trainSuffixL += convertSpectral4(mulSpectralRgb4(trainSuffixTp, mat.color, lambdas, enSpectral), lambdas, enSpectral);
+                }
                 break;
             }
 
             if (mat.type == MAT_DIELECTRIC)
             {
-                bool entering = (insideSphereIdx != curHit.sphereIdx) && (dot(curRd, curHit.geomNormal) < 0.0f);
+                bool entering = (curHit.sphereIdx >= 0) ? (insideSphereIdx != curHit.sphereIdx) : (dot(curRd, curHit.geomNormal) < 0.0f);
                 float3 n = entering ? curHit.geomNormal : -curHit.geomNormal;
                 float cos1 = clamp(abs(dot(curRd, n)), 0.0f, 1.0f);
                 float dispIor = enSpectral ? dispersionIor(mat.specularity, lambdas.x, dispersionStrength) : mat.specularity;
@@ -714,6 +804,24 @@ void rgTier4Ultra()
 
                 if (tir || rand01(seed) < refl)
                 {
+                    if (enSpectral && !heroDispersed)
+                    {
+                        float pRefl0 = tir ? 1.0f : max(1e-4f, refl);
+                        float4 fresScale = float4(1.0f, 1.0f, 1.0f, 1.0f);
+                        [ForceUnroll]
+                        for (int k = 1; k < 4; ++k)
+                        {
+                            float iorK = dispersionIor(mat.specularity, lambdas[k], dispersionStrength);
+                            float nrK = entering ? (1.0f / iorK) : iorK;
+                            float rK, c2K;
+                            bool tirK;
+                            evalDielectricFresnel(cos1, nrK, rK, c2K, tirK);
+                            float fK = tirK ? 1.0f : rK;
+                            fresScale[k] = min(fK / pRefl0, 4.0f);
+                        }
+                        specThroughput *= fresScale;
+                        if (trainSuffixActive) trainSuffixTp *= fresScale;
+                    }
                     curRo = curHit.worldPos + n * 2e-4f;
                     curRd = normalize(reflect(curRd, n));
                 }
@@ -723,7 +831,9 @@ void rgTier4Ultra()
                     {
                         heroDispersed = true;
                         specThroughput = float4(specThroughput.x * 4.0f, 0.0f, 0.0f, 0.0f);
+                        if (trainSuffixActive) trainSuffixTp = float4(trainSuffixTp.x * 4.0f, 0.0f, 0.0f, 0.0f);
                     }
+                    if (prevFromPedestalDiffuse) pathIsPedestalCaustic = true;
                     curRd = normalize(nratio * curRd + (nratio * cos1 - cos2) * n);
                     curRo = curHit.worldPos - n * 2e-4f;
                     if (entering)
@@ -779,30 +889,33 @@ void rgTier4Ultra()
 
             if (isTrainingPixel && !trainRecorded && bounce >= 1u && roughVal >= 0.20f && !heroDispersed)
             {
-                float normTp = max(1e-4f, max(throughputRgb.r, max(throughputRgb.g, throughputRgb.b)));
-                if (normTp > 1e-4f)
-                {
-                    trainRecorded = true;
-                    trainSample.worldPos = curHit.worldPos;
-                    trainSample.roughness = roughVal;
-                    trainSample.normal = n;
-                    trainSample.specFlag = specFlag;
-                    trainSample.viewDir = -curRd;
-                    trainSample.pad0 = 0.0f;
-                    trainSample.diffAlbedo = diffWeight;
-                    trainSample.pad1 = 0.0f;
-                    trainSample.specAlbedo = specWeight;
-                    trainSample.pad2 = 0.0f;
-                    trainSample.targetRad = float3(0, 0, 0);
-                    trainSample.valid = 1u;
-                    trainTpAtQuery = max(float3(1e-4f, 1e-4f, 1e-4f), throughputRgb);
-                    LAtTrainQuery = L;
-                }
+                trainRecorded = true;
+                trainSuffixActive = true;
+                trainSuffixTp = float4(1.0f, 1.0f, 1.0f, 1.0f);
+                trainSuffixL = float3(0.0f, 0.0f, 0.0f);
+                trainSample.worldPos = curHit.worldPos;
+                trainSample.roughness = roughVal;
+                trainSample.normal = n;
+                trainSample.specFlag = specFlag;
+                trainSample.viewDir = -curRd;
+                trainSample.pad0 = 0.0f;
+                trainSample.diffAlbedo = diffWeight;
+                trainSample.pad1 = 0.0f;
+                trainSample.specAlbedo = specWeight;
+                trainSample.pad2 = 0.0f;
+                trainSample.targetRad = float3(0, 0, 0);
+                trainSample.valid = 1u;
             }
 
-            if (enCaustics && (curHit.clusterId != 0xFFFFFFFFu || mat.texture == TEX_MARBLE) && any(diffWeight > 1e-5f))
+            bool onPedestalTop = isPedestalTopSurface4(mat, curHit);
+            if (enCaustics && onPedestalTop && any(diffWeight > 1e-5f))
             {
-                L += throughputRgb * diffWeight * (samplePedestalCaustic4(curHit.worldPos) * kInvPi);
+                float3 causticIrr = samplePedestalCaustic4(curHit.worldPos);
+                L += convertSpectral4(evalSpectralNee4(specThroughput, diffWeight, causticIrr, kInvPi, lambdas, enSpectral), lambdas, enSpectral);
+                if (trainSuffixActive)
+                {
+                    trainSuffixL += convertSpectral4(evalSpectralNee4(trainSuffixTp, diffWeight, causticIrr, kInvPi, lambdas, enSpectral), lambdas, enSpectral);
+                }
             }
 
             if (bounce == 0u && any(diffWeight > 1e-6f))
@@ -849,9 +962,10 @@ void rgTier4Ultra()
                 {
                     float2 prevUv;
                     float prevZ;
-                    if (projectWorldToUv(curHit.worldPos, gParams.prevCamVp, gParams.prevCamVdir, gParams.prevCamHvec, gParams.prevCamVvec, prevUv, prevZ))
+                    // Reproject gbPrevWorldPos (accounts for orbiting hero spheres) and floor() pixel coords
+                    if (projectWorldToUv(gbPrevWorldPos, gParams.prevCamVp, gParams.prevCamVdir, gParams.prevCamHvec, gParams.prevCamVvec, prevUv, prevZ))
                     {
-                        int2 prevPix = int2(prevUv * float2(gParams.width, gParams.height));
+                        int2 prevPix = int2(floor(prevUv * float2(gParams.width, gParams.height)));
                         if (prevPix.x >= 0 && prevPix.y >= 0 && prevPix.x < int(gParams.width) && prevPix.y < int(gParams.height))
                         {
                             float4 pnd = gPrevNormalDepth.Load(int3(prevPix, 0));
@@ -859,23 +973,30 @@ void rgTier4Ultra()
                             if (dot(pnd.xyz, n) > 0.90f && depthRel < 0.08f)
                             {
                                 EnvReservoir prevR = gPrevReservoirs[uint(prevPix.y) * gParams.width + uint(prevPix.x)];
-                                if (prevR.M > 0u && prevR.wSum > 0.0f)
+                                if (prevR.M > 0u)
                                 {
                                     uint clampedM = min(prevR.M, 20u);
-                                    float cosPrev = max(0.0f, dot(n, prevR.sampleDir));
-                                    float prevHat = 0.0f;
-                                    if (cosPrev > 0.0f && !isOccludedBeforeBoxEnv4(curHit.worldPos + n * 2e-4f, prevR.sampleDir, 2e-4f, tRay))
-                                    {
-                                        float3 envHitP = intersectBoxEnvPoint(curHit.worldPos, prevR.sampleDir, gParams.boxEnvMin.xyz, gParams.boxEnvMax.xyz);
-                                        prevHat = luminanceRad4(diffWeight * (cosPrev * kInvPi) * sampleProbeShowcase4(envHitP));
-                                    }
                                     float wNew = bestTargetPdf * W_comb * float(M_cand);
-                                    float wPrev = prevHat * prevR.wSum * float(clampedM);
+                                    float wPrev = 0.0f;
+                                    // Rotate previous sky sample direction by delta probe yaw so temporal reuse tracks sky rotation
+                                    float3 prevDir = rotY4(prevR.sampleDir, gTier4.optics.w - gTier4.caustExtra.w);
+                                    float prevHat = 0.0f;
+                                    if (prevR.wSum > 0.0f)
+                                    {
+                                        float cosPrev = max(0.0f, dot(n, prevDir));
+                                        if (cosPrev > 0.0f && !isOccludedBeforeBoxEnv4(curHit.worldPos + n * 2e-4f, prevDir, 2e-4f, tRay))
+                                        {
+                                            float3 envHitP = intersectBoxEnvPoint(curHit.worldPos, prevDir, gParams.boxEnvMin.xyz, gParams.boxEnvMax.xyz);
+                                            prevHat = luminanceRad4(diffWeight * (cosPrev * kInvPi) * sampleProbeShowcase4(envHitP));
+                                        }
+                                        wPrev = prevHat * prevR.wSum * float(clampedM);
+                                    }
                                     float wTotal = wNew + wPrev;
+                                    // Always count clampedM even if prevR.wSum == 0 to avoid survivorship bias
                                     totalM = M_cand + clampedM;
                                     if (wTotal > 0.0f && rand01(seed) * wTotal <= wPrev)
                                     {
-                                        bestDir = prevR.sampleDir;
+                                        bestDir = prevDir;
                                         bestTargetPdf = prevHat;
                                     }
                                     W_comb = (bestTargetPdf > 1e-7f) ? (wTotal / (float(totalM) * bestTargetPdf)) : 0.0f;
@@ -885,10 +1006,11 @@ void rgTier4Ultra()
                     }
                 }
 
+                W_comb = min(W_comb, 500.0f);
                 res.sampleDir = bestDir;
                 res.wSum = W_comb;
                 res.targetPdf = bestTargetPdf;
-                res.M = totalM;
+                res.M = min(totalM, 24u);
                 gCurReservoirs[pixIdx] = res;
 
                 if (bestTargetPdf > 0.0f && W_comb > 0.0f)
@@ -896,7 +1018,7 @@ void rgTier4Ultra()
                     float cosNL = max(0.0f, dot(n, bestDir));
                     float3 envHit = intersectBoxEnvPoint(curHit.worldPos, bestDir, gParams.boxEnvMin.xyz, gParams.boxEnvMax.xyz);
                     float3 envRad = sampleProbeShowcase4(envHit);
-                    L += convertSpectral4(mulSpectralRgb4(specThroughput, diffWeight * (cosNL * kInvPi) * envRad, lambdas, enSpectral), lambdas, enSpectral) * W_comb;
+                    L += convertSpectral4(evalSpectralNee4(specThroughput, diffWeight, envRad, (cosNL * kInvPi) * W_comb, lambdas, enSpectral), lambdas, enSpectral);
                 }
             }
             else
@@ -918,7 +1040,12 @@ void rgTier4Ultra()
                         float3 envRad = sampleProbeShowcase4(envHit);
                         float pdfBsdf = cosNL * kInvPi * (1.0f - specProb);
                         float wLight = (pdfLight * pdfLight) / max(1e-12f, pdfLight * pdfLight + pdfBsdf * pdfBsdf);
-                        L += convertSpectral4(mulSpectralRgb4(specThroughput, diffWeight * (cosNL * kInvPi) * envRad, lambdas, enSpectral), lambdas, enSpectral) * (wLight / max(1e-7f, pdfLight));
+                        float factor = (cosNL * kInvPi) * (wLight / max(1e-7f, pdfLight));
+                        L += convertSpectral4(evalSpectralNee4(specThroughput, diffWeight, envRad, factor, lambdas, enSpectral), lambdas, enSpectral);
+                        if (trainSuffixActive)
+                        {
+                            trainSuffixL += convertSpectral4(evalSpectralNee4(trainSuffixTp, diffWeight, envRad, factor, lambdas, enSpectral), lambdas, enSpectral);
+                        }
                     }
                 }
             }
@@ -926,22 +1053,33 @@ void rgTier4Ultra()
             float xi = rand01(seed);
             if (xi < specProb && specProb > 1e-6f)
             {
-                specThroughput = mulSpectralRgb4(specThroughput, specWeight / specProb, lambdas, enSpectral);
+                float wardW;
+                float3 specDir = sampleWardGlossyDir4(curRd, n, mat.roughness, seed, wardW);
+                if (wardW <= 1e-6f) break;
+                float3 sMul = (specWeight / specProb) * wardW;
+                specThroughput = mulSpectralRgb4(specThroughput, sMul, lambdas, enSpectral);
+                if (trainSuffixActive) trainSuffixTp = mulSpectralRgb4(trainSuffixTp, sMul, lambdas, enSpectral);
                 curRo = curHit.worldPos + n * 2e-4f;
-                curRd = sampleWardGlossyDir4(curRd, n, mat.roughness, seed);
+                curRd = specDir;
                 prevWasSpecularOrPrimary = true;
                 skipBoxEnvDirect = false;
+                prevFromPedestalDiffuse = false;
+                pathIsPedestalCaustic = false;
             }
             else if ((1.0f - specProb) > 1e-6f)
             {
                 float pdfDiff;
                 float3 newDir = sampleCosineHemisphere(rand02(seed), n, pdfDiff);
-                specThroughput = mulSpectralRgb4(specThroughput, diffWeight / (1.0f - specProb), lambdas, enSpectral);
+                float3 dMul = diffWeight / (1.0f - specProb);
+                specThroughput = mulSpectralRgb4(specThroughput, dMul, lambdas, enSpectral);
+                if (trainSuffixActive) trainSuffixTp = mulSpectralRgb4(trainSuffixTp, dMul, lambdas, enSpectral);
                 curRo = curHit.worldPos + n * 2e-4f;
                 curRd = newDir;
                 prevBsdfPdf = pdfDiff * (1.0f - specProb);
                 skipBoxEnvDirect = (bounce == 0u);
                 prevWasSpecularOrPrimary = (insideDielectricMat >= 0);
+                prevFromPedestalDiffuse = onPedestalTop;
+                pathIsPedestalCaustic = false;
             }
             else break;
 
@@ -951,12 +1089,13 @@ void rgTier4Ultra()
                 float pSurv = clamp(maxT, 0.05f, 0.95f);
                 if (rand01(seed) > pSurv) break;
                 specThroughput /= pSurv;
+                if (trainSuffixActive) trainSuffixTp /= pSurv;
             }
         }
 
         if (trainRecorded)
         {
-            float3 suffixL = max(float3(0.0f, 0.0f, 0.0f), L - LAtTrainQuery) / trainTpAtQuery;
+            float3 suffixL = max(float3(0.0f, 0.0f, 0.0f), trainSuffixL);
             if (all(isfinite(suffixL)))
             {
                 trainSample.targetRad = min(suffixL, float3(32.0f, 32.0f, 32.0f));
@@ -972,7 +1111,8 @@ void rgTier4Ultra()
     {
         float3 volScatter;
         float volTr;
-        integrateEucalyptusMist(bRo, bRd, hit.hit ? hit.t : 11.5f, fogDensity, fogAnisotropy, timeSec, tRay, seed, volScatter, volTr);
+        float volMaxDist = (hit.hit && !hit.isBoxEnv) ? hit.t : 100.0f;
+        integrateEucalyptusMist(bRo, bRd, volMaxDist, fogDensity, fogAnisotropy, timeSec, tRay, seed, volScatter, volTr);
         L = L * volTr + volScatter;
     }
 
@@ -991,9 +1131,16 @@ void rgTier4Ultra()
     if (peakL > 64.0f) L *= (64.0f / peakL);
 
     float3 outL = L;
-    if (accumStatic && gParams.accumCount > 0u)
+    if (accumStatic)
     {
-        outL = lerp(gOutColorNoisy[pix].rgb, L, 1.0f / float(gParams.accumCount + 1u));
+        if (!temporalReset && gParams.accumCount > 0u)
+        {
+            outL = lerp(gOutColorNoisy[pix].rgb, L, 1.0f / float(gParams.accumCount + 1u));
+        }
+    }
+    else
+    {
+        outL = max(L, float3(0.0f, 0.0f, 0.0f));
     }
     gOutColorNoisy[pix] = float4(outL, 1.0f);
 }

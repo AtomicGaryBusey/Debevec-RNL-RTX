@@ -170,7 +170,8 @@ public:
         const RnlView& view,
         const RnlView& prevView,
         const RnlOptrad& optrad,
-        const RenderSettings& settings);
+        const RenderSettings& settings,
+        uint32_t frameSlot = 0u);
 
     /// Synchronous helper for headless frame generation or readback verification.
     bool renderFrameAndReadback(
@@ -203,8 +204,8 @@ private:
     void destroyShowcaseTargets(const VkContext& ctx);
     void updateRtDescriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
     void updateShowcaseDescriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
-    void updateTier3Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
-    void updateTier4Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel, bool useMotionTlas = true);
+    void updateTier3Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel, bool useClas = true);
+    void updateTier4Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel, bool useMotionTlas = true, bool useClas = true);
     void updatePostDescriptors(const VkContext& ctx);
     void dispatchPostOp(VkCommandBuffer cmd, uint32_t setIndex, uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH, uint32_t op, float p0 = 0.0f, float p1 = 0.0f);
 
@@ -218,7 +219,8 @@ private:
     uint32_t causticStep_ = 0;
     float timestampPeriodNs_ = 1.0f;
     bool queryPoolValid_ = false;
-    bool hasTimedFrame_ = false;
+    bool slotHasTimedFrame_[2] = {false, false};
+    bool slotRanAdaptive_[2] = {false, false};
     GpuTimingStats lastStats_{};
     const VkContext* cachedCtx_ = nullptr;
     const RnlGpuAssets* cachedAssets_ = nullptr;
@@ -230,6 +232,7 @@ private:
     VkQueryPool queryPool_ = VK_NULL_HANDLE;
 
     AllocatedBuffer paramsBuf_;
+    AllocatedBuffer dummySsbo_;
     AllocatedBuffer sbtBuf_;
     AllocatedBuffer shwSbtBuf_;
     AllocatedBuffer shwReservoirs_[2];
@@ -243,11 +246,13 @@ private:
     AllocatedBuffer tier4ActivePixelsBuf_;
     AllocatedBuffer tier4ActiveCounterBuf_;
     AllocatedBuffer tier4IndirectCmdBuf_;
-    AllocatedBuffer tier4CounterReadbackBuf_;
+    AllocatedBuffer tier4CounterReadbackBuf_[2];
     float prevHeroTimeSec_ = 0.0f;
+    float prevProbeYawRad_ = 0.0f;
     bool prevOrbit_ = false;
     bool hasPrevHeroPose_ = false;
-    bool tier4Init_ = false;
+    bool tier3BoundClas_ = false;
+    bool tier4BoundClas_ = false;
     bool tier4BoundMotionTlas_ = false;
     VkStridedDeviceAddressRegionKHR sbtRaygen_{};
     VkStridedDeviceAddressRegionKHR sbtMiss_{};

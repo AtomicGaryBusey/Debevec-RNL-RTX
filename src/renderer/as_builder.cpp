@@ -65,6 +65,7 @@ BlasHandle buildSingleAs(
     asci.size = sizes.accelerationStructureSize;
     asci.type = asType;
     if (vkCreateAccelerationStructureKHR(ctx.device, &asci, nullptr, &out.handle) != VK_SUCCESS) {
+        ctx.destroyBuffer(out.buffer);
         return {};
     }
 
@@ -325,7 +326,7 @@ bool RnlAccelerationStructures::buildFromScene(const VkContext& ctx, const RnlSc
 }
 
 bool RnlAccelerationStructures::buildTier3MegaGeometry(const VkContext& ctx, const RnlScene& scene, std::string* err) {
-    if (!ctx.caps.hasClas || !ctx.caps.hasPtlas) return true;
+    if (!ctx.caps.hasClas) return true;
 
     auto pfnGetClasSizes = vkGetClusterAccelerationStructureBuildSizesNV
         ? vkGetClusterAccelerationStructureBuildSizesNV
@@ -340,16 +341,15 @@ bool RnlAccelerationStructures::buildTier3MegaGeometry(const VkContext& ctx, con
         ? vkCmdBuildPartitionedAccelerationStructuresNV
         : reinterpret_cast<PFN_vkCmdBuildPartitionedAccelerationStructuresNV>(vkGetDeviceProcAddr(ctx.device, "vkCmdBuildPartitionedAccelerationStructuresNV"));
 
-    if (!pfnGetClasSizes || !pfnCmdBuildClas || !pfnGetPtlasSizes || !pfnCmdBuildPtlas) {
-        if (err) *err = "Missing CLAS/PTLAS entrypoints";
+    if (!pfnGetClasSizes || !pfnCmdBuildClas) {
+        if (err) *err = "Missing CLAS entrypoints";
         return false;
     }
 
-    // 1. Subdivide pedestal triangles (4x4 barycentric tessellation = 16x sub-tris per coarse tri)
+    // 1. Subdivide pedestal triangles (16x16 barycentric tessellation)
     // and partition into hardware-friendly <=64-triangle CLAS clusters.
     std::vector<RnlVertex> subVerts;
     std::vector<uint32_t> subTriIndices;
-    std::vector<uint32_t> nonPedTris;
     constexpr uint32_t kSubDiv = 16;
 
     auto evalEdgeCarve = [](RnlVertex& v) {
@@ -375,9 +375,6 @@ bool RnlAccelerationStructures::buildTier3MegaGeometry(const VkContext& ctx, con
         const RnlVertex& c = scene.triVertices[i2];
 
         if ((a.objectFlags & 2u) == 0u) {
-            nonPedTris.push_back(i0);
-            nonPedTris.push_back(i1);
-            nonPedTris.push_back(i2);
             continue;
         }
 
@@ -421,7 +418,9 @@ bool RnlAccelerationStructures::buildTier3MegaGeometry(const VkContext& ctx, con
     const uint32_t totalPedTris = static_cast<uint32_t>(subTriIndices.size() / 3u);
     if (totalPedTris == 0u) return true;
 
-    constexpr uint32_t kClusterMaxTris = 64u;
+    const uint32_t hwMaxTris = (ctx.caps.clasProps.maxTrianglesPerCluster > 0u) ? ctx.caps.clasProps.maxTrianglesPerCluster : 64u;
+    const uint32_t hwMaxVerts = (ctx.caps.clasProps.maxVerticesPerCluster > 0u) ? ctx.caps.clasProps.maxVerticesPerCluster : 256u;
+    const uint32_t kClusterMaxTris = std::max(1u, std::min({64u, hwMaxTris, hwMaxVerts / 3u}));
     const uint32_t numClusters = (totalPedTris + kClusterMaxTris - 1u) / kClusterMaxTris;
     clasClusterCount = numClusters;
     clasTriangleCount = totalPedTris;
@@ -659,99 +658,98 @@ bool RnlAccelerationStructures::buildTier3MegaGeometry(const VkContext& ctx, con
     }
     hasClas = true;
 
-    // 4. Build Partitioned TLAS (PTLAS) using VK_NV_partitioned_acceleration_structure
-    VkPartitionedAccelerationStructureFlagsNV ptFlags{VK_STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_FLAGS_NV};
-    ptFlags.enablePartitionTranslation = VK_TRUE;
-
-    VkPartitionedAccelerationStructureInstancesInputNV ptIn{VK_STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCES_INPUT_NV, &ptFlags};
-    ptIn.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-    ptIn.instanceCount = 3;
-    ptIn.maxInstancePerPartitionCount = 2;
-    ptIn.partitionCount = 2;
-    ptIn.maxInstanceInGlobalPartitionCount = 2;
-
-    VkAccelerationStructureBuildSizesInfoKHR ptSizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-    pfnGetPtlasSizes(ctx.device, &ptIn, &ptSizes);
-
-    ptlasBuf = ctx.createBuffer(
-        std::max<VkDeviceSize>(4096, ptSizes.accelerationStructureSize),
-        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, false, 256);
-    ptlasScratchBuf = ctx.createBuffer(
-        std::max<VkDeviceSize>(4096, std::max(ptSizes.buildScratchSize, ptSizes.updateScratchSize)),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, false, 256);
-
+    // 4. Optional Partitioned TLAS (PTLAS) using VK_NV_partitioned_acceleration_structure (independent of CLAS)
     VkTransformMatrixKHR ident = {{
         {1.0f, 0.0f, 0.0f, 0.0f},
         {0.0f, 1.0f, 0.0f, 0.0f},
         {0.0f, 0.0f, 1.0f, 0.0f},
     }};
-    VkPartitionedAccelerationStructureWriteInstanceDataNV ptInsts[3]{};
-    // Instance 0 (Partition 0): Subdivided CLAS Marble Pedestal
-    ptInsts[0].transform = ident;
-    ptInsts[0].instanceID = 3u;
-    ptInsts[0].instanceMask = 0xFFu;
-    ptInsts[0].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
-    ptInsts[0].instanceIndex = 0u;
-    ptInsts[0].partitionIndex = 0u;
-    ptInsts[0].accelerationStructure = clasPedestalBlasAddr;
-    // Instance 1 (Partition 1): Hardware Spheres
-    ptInsts[1].transform = ident;
-    ptInsts[1].instanceID = 1u;
-    ptInsts[1].instanceMask = 0xFFu;
-    ptInsts[1].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
-    ptInsts[1].instanceIndex = 1u;
-    ptInsts[1].partitionIndex = 1u;
-    ptInsts[1].accelerationStructure = sphereBlas.deviceAddress;
-    // Instance 2 (Global Partition): Hardware LSS
-    ptInsts[2].transform = ident;
-    ptInsts[2].instanceID = 2u;
-    ptInsts[2].instanceMask = 0xFFu;
-    ptInsts[2].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
-    ptInsts[2].instanceIndex = 2u;
-    ptInsts[2].partitionIndex = VK_PARTITIONED_ACCELERATION_STRUCTURE_PARTITION_INDEX_GLOBAL_NV;
-    ptInsts[2].accelerationStructure = lssBlas.deviceAddress;
+    if (ctx.caps.hasPtlas && pfnGetPtlasSizes && pfnCmdBuildPtlas) {
+        VkPartitionedAccelerationStructureFlagsNV ptFlags{VK_STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_FLAGS_NV};
+        ptFlags.enablePartitionTranslation = VK_TRUE;
 
-    AllocatedBuffer ptInstsBuf = ctx.createBuffer(
-        sizeof(ptInsts),
-        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-    ctx.uploadBufferData(ptInstsBuf, ptInsts, sizeof(ptInsts));
+        VkPartitionedAccelerationStructureInstancesInputNV ptIn{VK_STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCES_INPUT_NV, &ptFlags};
+        ptIn.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+        ptIn.instanceCount = 3;
+        ptIn.maxInstancePerPartitionCount = 2;
+        ptIn.partitionCount = 2;
+        ptIn.maxInstanceInGlobalPartitionCount = 2;
 
-    VkBuildPartitionedAccelerationStructureIndirectCommandNV ptCmd{};
-    ptCmd.opType = VK_PARTITIONED_ACCELERATION_STRUCTURE_OP_TYPE_WRITE_INSTANCE_NV;
-    ptCmd.argCount = 3u;
-    ptCmd.argData = {ptInstsBuf.deviceAddress, sizeof(VkPartitionedAccelerationStructureWriteInstanceDataNV)};
-    AllocatedBuffer ptCmdBuf = ctx.createBuffer(
-        sizeof(ptCmd),
-        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-    ctx.uploadBufferData(ptCmdBuf, &ptCmd, sizeof(ptCmd));
+        VkAccelerationStructureBuildSizesInfoKHR ptSizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        pfnGetPtlasSizes(ctx.device, &ptIn, &ptSizes);
 
-    uint32_t opCount = 1u;
-    AllocatedBuffer ptCountBuf = ctx.createBuffer(
-        sizeof(uint32_t),
-        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-    ctx.uploadBufferData(ptCountBuf, &opCount, sizeof(uint32_t));
+        ptlasBuf = ctx.createBuffer(
+            std::max<VkDeviceSize>(4096, ptSizes.accelerationStructureSize),
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, false, 256);
+        ptlasScratchBuf = ctx.createBuffer(
+            std::max<VkDeviceSize>(4096, std::max(ptSizes.buildScratchSize, ptSizes.updateScratchSize)),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, false, 256);
 
-    VkBuildPartitionedAccelerationStructureInfoNV ptBuild{VK_STRUCTURE_TYPE_BUILD_PARTITIONED_ACCELERATION_STRUCTURE_INFO_NV};
-    ptBuild.input = ptIn;
-    ptBuild.srcAccelerationStructureData = 0;
-    ptBuild.dstAccelerationStructureData = ptlasBuf.deviceAddress;
-    ptBuild.scratchData = ptlasScratchBuf.deviceAddress;
-    ptBuild.srcInfos = ptCmdBuf.deviceAddress;
-    ptBuild.srcInfosCount = ptCountBuf.deviceAddress;
+        VkPartitionedAccelerationStructureWriteInstanceDataNV ptInsts[3]{};
+        ptInsts[0].transform = ident;
+        ptInsts[0].instanceID = 3u;
+        ptInsts[0].instanceMask = 0xFFu;
+        ptInsts[0].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
+        ptInsts[0].instanceIndex = 0u;
+        ptInsts[0].partitionIndex = 0u;
+        ptInsts[0].accelerationStructure = clasPedestalBlasAddr;
+        ptInsts[1].transform = ident;
+        ptInsts[1].instanceID = 1u;
+        ptInsts[1].instanceMask = 0xFFu;
+        ptInsts[1].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
+        ptInsts[1].instanceIndex = 1u;
+        ptInsts[1].partitionIndex = 1u;
+        ptInsts[1].accelerationStructure = sphereBlas.deviceAddress;
+        ptInsts[2].transform = ident;
+        ptInsts[2].instanceID = 2u;
+        ptInsts[2].instanceMask = 0xFFu;
+        ptInsts[2].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
+        ptInsts[2].instanceIndex = 2u;
+        ptInsts[2].partitionIndex = VK_PARTITIONED_ACCELERATION_STRUCTURE_PARTITION_INDEX_GLOBAL_NV;
+        ptInsts[2].accelerationStructure = lssBlas.deviceAddress;
 
-    ctx.immediateSubmit([&](VkCommandBuffer cmd) {
-        pfnCmdBuildPtlas(cmd, &ptBuild);
-    });
+        AllocatedBuffer ptInstsBuf = ctx.createBuffer(
+            sizeof(ptInsts),
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+        ctx.uploadBufferData(ptInstsBuf, ptInsts, sizeof(ptInsts));
 
-    ctx.destroyBuffer(ptInstsBuf);
-    ctx.destroyBuffer(ptCmdBuf);
-    ctx.destroyBuffer(ptCountBuf);
-    hasPtlas = true;
+        VkBuildPartitionedAccelerationStructureIndirectCommandNV ptCmd{};
+        ptCmd.opType = VK_PARTITIONED_ACCELERATION_STRUCTURE_OP_TYPE_WRITE_INSTANCE_NV;
+        ptCmd.argCount = 3u;
+        ptCmd.argData = {ptInstsBuf.deviceAddress, sizeof(VkPartitionedAccelerationStructureWriteInstanceDataNV)};
+        AllocatedBuffer ptCmdBuf = ctx.createBuffer(
+            sizeof(ptCmd),
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+        ctx.uploadBufferData(ptCmdBuf, &ptCmd, sizeof(ptCmd));
+
+        uint32_t opCount = 1u;
+        AllocatedBuffer ptCountBuf = ctx.createBuffer(
+            sizeof(uint32_t),
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+        ctx.uploadBufferData(ptCountBuf, &opCount, sizeof(uint32_t));
+
+        VkBuildPartitionedAccelerationStructureInfoNV ptBuild{VK_STRUCTURE_TYPE_BUILD_PARTITIONED_ACCELERATION_STRUCTURE_INFO_NV};
+        ptBuild.input = ptIn;
+        ptBuild.srcAccelerationStructureData = 0;
+        ptBuild.dstAccelerationStructureData = ptlasBuf.deviceAddress;
+        ptBuild.scratchData = ptlasScratchBuf.deviceAddress;
+        ptBuild.srcInfos = ptCmdBuf.deviceAddress;
+        ptBuild.srcInfosCount = ptCountBuf.deviceAddress;
+
+        ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+            pfnCmdBuildPtlas(cmd, &ptBuild);
+        });
+
+        ctx.destroyBuffer(ptInstsBuf);
+        ctx.destroyBuffer(ptCmdBuf);
+        ctx.destroyBuffer(ptCountBuf);
+        hasPtlas = (ptlasBuf.buffer != VK_NULL_HANDLE);
+    }
 
     // 5. Build Tier 3 TLAS referencing clasPedestalBlasAddr + sphereBlas + lssBlas (instanceCustomIndex=3 for CLAS!)
     VkAccelerationStructureInstanceKHR t3Insts[3]{};
@@ -814,11 +812,9 @@ bool RnlAccelerationStructures::buildTier4StaticAndHeroSpheres(const VkContext& 
             heroMap.push_back(static_cast<uint32_t>(i));
         }
     }
-    if (heroPos.empty() || statPos.empty()) {
-        // Fallback if scene layout unexpected: treat all spheres as hero
-        statPos = heroPos;
-        statRad = heroRad;
-        statMap = heroMap;
+    if (heroPos.empty() && statPos.empty()) {
+        if (err) *err = "Scene contains no spheres for Tier 4 sphere BLAS";
+        return false;
     }
     tier4StaticSphereCount = static_cast<uint32_t>(statPos.size());
     tier4HeroSphereCount = static_cast<uint32_t>(heroPos.size());
@@ -832,6 +828,17 @@ bool RnlAccelerationStructures::buildTier4StaticAndHeroSpheres(const VkContext& 
         AllocatedBuffer& mapBuf,
         BlasHandle& outBlas)
     {
+        if (pos.empty()) {
+            // Allocate tiny dummy uint32 map buffer so descriptor sets stay valid without creating a 0-byte BLAS
+            uint32_t zeroIdx = 0u;
+            mapBuf = ctx.createBuffer(
+                sizeof(uint32_t),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+            ctx.uploadBufferData(mapBuf, &zeroIdx, sizeof(uint32_t));
+            outBlas = {};
+            return mapBuf.buffer != VK_NULL_HANDLE;
+        }
         posBuf = ctx.createBuffer(
             pos.size() * sizeof(Float3),
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -880,8 +887,8 @@ bool RnlAccelerationStructures::initTier4Dynamic(
     const std::string& shaderDir,
     std::string* err)
 {
-    if (!hasClas || !hasPtlas || clasClusterCount == 0 || clasVertexCount == 0) {
-        return true; // Tier 3 mega-geometry absent; skip Tier 4 dynamic AS gracefully
+    if (!hasClas || clasClusterCount == 0 || clasVertexCount == 0) {
+        return true; // Tier 3 CLAS absent; skip Tier 4 dynamic AS gracefully
     }
     if (!buildTier4StaticAndHeroSpheres(ctx, scene, err)) {
         return false;
@@ -893,14 +900,8 @@ bool RnlAccelerationStructures::initTier4Dynamic(
     auto pfnCmdBuildClas = vkCmdBuildClusterAccelerationStructureIndirectNV
         ? vkCmdBuildClusterAccelerationStructureIndirectNV
         : reinterpret_cast<PFN_vkCmdBuildClusterAccelerationStructureIndirectNV>(vkGetDeviceProcAddr(ctx.device, "vkCmdBuildClusterAccelerationStructureIndirectNV"));
-    auto pfnGetPtlasSizes = vkGetPartitionedAccelerationStructuresBuildSizesNV
-        ? vkGetPartitionedAccelerationStructuresBuildSizesNV
-        : reinterpret_cast<PFN_vkGetPartitionedAccelerationStructuresBuildSizesNV>(vkGetDeviceProcAddr(ctx.device, "vkGetPartitionedAccelerationStructuresBuildSizesNV"));
-    auto pfnCmdBuildPtlas = vkCmdBuildPartitionedAccelerationStructuresNV
-        ? vkCmdBuildPartitionedAccelerationStructuresNV
-        : reinterpret_cast<PFN_vkCmdBuildPartitionedAccelerationStructuresNV>(vkGetDeviceProcAddr(ctx.device, "vkCmdBuildPartitionedAccelerationStructuresNV"));
 
-    if (!pfnGetClasSizes || !pfnCmdBuildClas || !pfnGetPtlasSizes || !pfnCmdBuildPtlas) {
+    if (!pfnGetClasSizes || !pfnCmdBuildClas) {
         return true;
     }
 
@@ -1191,51 +1192,7 @@ bool RnlAccelerationStructures::initTier4Dynamic(
     clasDynPedestalBlasAddr = *static_cast<const uint64_t*>(clasDynBlasAddrDevBuf.allocInfo.pMappedData);
     hasTier4DynamicClas = (clasDynPedestalBlasAddr != 0);
 
-    // 4. Allocate Dynamic PTLAS (4 instances across 3 partitions + global)
-    {
-        VkPartitionedAccelerationStructureFlagsNV ptFlags{VK_STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_FLAGS_NV};
-        ptFlags.enablePartitionTranslation = VK_TRUE;
-        VkPartitionedAccelerationStructureInstancesInputNV ptIn{VK_STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCES_INPUT_NV, &ptFlags};
-        ptIn.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-        ptIn.instanceCount = 4;
-        ptIn.maxInstancePerPartitionCount = 2;
-        ptIn.partitionCount = 3;
-        ptIn.maxInstanceInGlobalPartitionCount = 2;
-
-        VkAccelerationStructureBuildSizesInfoKHR ptSizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-        pfnGetPtlasSizes(ctx.device, &ptIn, &ptSizes);
-
-        ptlasDynBuf = ctx.createBuffer(
-            std::max<VkDeviceSize>(4096, ptSizes.accelerationStructureSize),
-            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, false, 256);
-        ptlasDynScratchBuf = ctx.createBuffer(
-            std::max<VkDeviceSize>(4096, std::max(ptSizes.buildScratchSize, ptSizes.updateScratchSize)),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, false, 256);
-        ptlasDynInstsDevBuf = ctx.createBuffer(
-            4u * sizeof(VkPartitionedAccelerationStructureWriteInstanceDataNV),
-            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        ptlasDynCmdBuf = ctx.createBuffer(
-            sizeof(VkBuildPartitionedAccelerationStructureIndirectCommandNV),
-            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        ptlasDynCountBuf = ctx.createBuffer(
-            sizeof(uint32_t),
-            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-
-        VkBuildPartitionedAccelerationStructureIndirectCommandNV ptCmd{};
-        ptCmd.opType = VK_PARTITIONED_ACCELERATION_STRUCTURE_OP_TYPE_WRITE_INSTANCE_NV;
-        ptCmd.argCount = 4u;
-        ptCmd.argData = {ptlasDynInstsDevBuf.deviceAddress, sizeof(VkPartitionedAccelerationStructureWriteInstanceDataNV)};
-        uint32_t opCnt = 1u;
-        ctx.uploadBufferData(ptlasDynCmdBuf, &ptCmd, sizeof(ptCmd));
-        ctx.uploadBufferData(ptlasDynCountBuf, &opCnt, sizeof(uint32_t));
-    }
-
-    // 5. Allocate Standard Tier 4 Dynamic TLAS (4 instances)
+    // 4. Allocate Standard Tier 4 Dynamic TLAS (up to 4 instances)
     {
         tier4TlasInstsDevBuf = ctx.createBuffer(
             4u * sizeof(VkAccelerationStructureInstanceKHR),
@@ -1357,9 +1314,6 @@ void RnlAccelerationStructures::updateTier4DynamicScene(
     auto pfnCmdBuildClas = vkCmdBuildClusterAccelerationStructureIndirectNV
         ? vkCmdBuildClusterAccelerationStructureIndirectNV
         : reinterpret_cast<PFN_vkCmdBuildClusterAccelerationStructureIndirectNV>(vkGetDeviceProcAddr(ctx.device, "vkCmdBuildClusterAccelerationStructureIndirectNV"));
-    auto pfnCmdBuildPtlas = vkCmdBuildPartitionedAccelerationStructuresNV
-        ? vkCmdBuildPartitionedAccelerationStructuresNV
-        : reinterpret_cast<PFN_vkCmdBuildPartitionedAccelerationStructuresNV>(vkGetDeviceProcAddr(ctx.device, "vkCmdBuildPartitionedAccelerationStructuresNV"));
 
     auto barrierMem = [&](VkPipelineStageFlags2 sStg, VkAccessFlags2 sAcc, VkPipelineStageFlags2 dStg, VkAccessFlags2 dAcc) {
         VkMemoryBarrier2 bar{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -1370,8 +1324,10 @@ void RnlAccelerationStructures::updateTier4DynamicScene(
         vkCmdPipelineBarrier2(cmd, &dep);
     };
 
-    // 1. Dynamic Displaced CLAS Pedestal rebuild when dispAmp changed or animated
-    const bool needDisplace = (lastDispAmp_ < 0.0f) || (dispAmp > 1e-5f) || (std::abs(dispAmp - lastDispAmp_) > 1e-5f);
+    const bool firstInit = (lastDispAmp_ < 0.0f);
+    // 1. Dynamic Displaced CLAS Pedestal rebuild only when amplitude or animated time actually changed
+    const bool needDisplace = firstInit || (std::abs(dispAmp - lastDispAmp_) > 1e-5f) ||
+                              (dispAmp > 1e-5f && std::abs(timeSec - lastDispTime_) > 1e-5f);
     if (needDisplace && displacePipe_ && pfnCmdBuildClas) {
         struct DisplacePushCpu {
             uint32_t vertexCount;
@@ -1464,51 +1420,24 @@ void RnlAccelerationStructures::updateTier4DynamicScene(
     VkTransformMatrixKHR heroT0 = makeHeroTransform(a0, y0);
     VkTransformMatrixKHR heroT1 = makeHeroTransform(a1, y1);
 
-    // 3. Upload instance arrays inline via vkCmdUpdateBuffer + GPU-side 8-byte patch of clasDynBlasAddrDevBuf
+    // 3. Upload active instance arrays inline via vkCmdUpdateBuffer + GPU-side 8-byte patch of clasDynBlasAddrDevBuf
     VkAccelerationStructureInstanceKHR t4Insts[4]{};
-    for (int i = 0; i < 4; ++i) {
-        t4Insts[i].transform = ident;
-        t4Insts[i].mask = 0xFFu;
-        t4Insts[i].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-    }
-    t4Insts[0].instanceCustomIndex = 3u;
-    t4Insts[0].accelerationStructureReference = clasDynPedestalBlasAddr;
-    t4Insts[1].instanceCustomIndex = 1u;
-    t4Insts[1].accelerationStructureReference = tier4StaticSphereBlas.deviceAddress;
-    t4Insts[2].instanceCustomIndex = 2u;
-    t4Insts[2].accelerationStructureReference = lssBlas.deviceAddress;
-    t4Insts[3].instanceCustomIndex = 4u;
-    t4Insts[3].transform = heroT1;
-    t4Insts[3].accelerationStructureReference = tier4HeroSphereBlas.deviceAddress;
+    uint32_t instCount = 0u;
+    auto pushStaticInst = [&](uint32_t customIdx, VkDeviceAddress blasAddr, const VkTransformMatrixKHR& xf) {
+        if (blasAddr == 0 || instCount >= 4u) return;
+        t4Insts[instCount].transform = xf;
+        t4Insts[instCount].instanceCustomIndex = customIdx;
+        t4Insts[instCount].mask = 0xFFu;
+        t4Insts[instCount].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        t4Insts[instCount].accelerationStructureReference = blasAddr;
+        ++instCount;
+    };
+    pushStaticInst(3u, clasDynPedestalBlasAddr, ident); // Slot 0 is always CLAS pedestal
+    pushStaticInst(1u, tier4StaticSphereBlas.deviceAddress, ident);
+    pushStaticInst(2u, lssBlas.deviceAddress, ident);
+    pushStaticInst(4u, tier4HeroSphereBlas.deviceAddress, heroT1);
 
-    vkCmdUpdateBuffer(cmd, tier4TlasInstsDevBuf.buffer, 0, sizeof(t4Insts), t4Insts);
-
-    VkPartitionedAccelerationStructureWriteInstanceDataNV ptInsts[4]{};
-    ptInsts[0].transform = ident;
-    ptInsts[0].instanceID = 3u; ptInsts[0].instanceMask = 0xFFu;
-    ptInsts[0].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
-    ptInsts[0].instanceIndex = 0u; ptInsts[0].partitionIndex = 0u;
-    ptInsts[0].accelerationStructure = clasDynPedestalBlasAddr;
-
-    ptInsts[1].transform = ident;
-    ptInsts[1].instanceID = 1u; ptInsts[1].instanceMask = 0xFFu;
-    ptInsts[1].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
-    ptInsts[1].instanceIndex = 1u; ptInsts[1].partitionIndex = 1u;
-    ptInsts[1].accelerationStructure = tier4StaticSphereBlas.deviceAddress;
-
-    ptInsts[2].transform = ident;
-    ptInsts[2].instanceID = 2u; ptInsts[2].instanceMask = 0xFFu;
-    ptInsts[2].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
-    ptInsts[2].instanceIndex = 2u; ptInsts[2].partitionIndex = VK_PARTITIONED_ACCELERATION_STRUCTURE_PARTITION_INDEX_GLOBAL_NV;
-    ptInsts[2].accelerationStructure = lssBlas.deviceAddress;
-
-    ptInsts[3].transform = heroT1;
-    ptInsts[3].instanceID = 4u; ptInsts[3].instanceMask = 0xFFu;
-    ptInsts[3].instanceFlags = VK_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCE_FLAG_TRIANGLE_FACING_CULL_DISABLE_BIT_NV;
-    ptInsts[3].instanceIndex = 3u; ptInsts[3].partitionIndex = 2u;
-    ptInsts[3].accelerationStructure = tier4HeroSphereBlas.deviceAddress;
-
-    vkCmdUpdateBuffer(cmd, ptlasDynInstsDevBuf.buffer, 0, sizeof(ptInsts), ptInsts);
+    vkCmdUpdateBuffer(cmd, tier4TlasInstsDevBuf.buffer, 0, sizeof(VkAccelerationStructureInstanceKHR) * instCount, t4Insts);
 
     struct alignas(16) MotionInstanceSlot {
         VkAccelerationStructureMotionInstanceNV inst{};
@@ -1516,23 +1445,27 @@ void RnlAccelerationStructures::updateTier4DynamicScene(
     };
     static_assert(sizeof(MotionInstanceSlot) == 160u, "Vulkan motion instance array stride must be 160 bytes");
 
+    const bool needMotionBuild = hasTier4Motion && (enableMotionBlur || firstInit);
     MotionInstanceSlot mInsts[4]{};
-    if (hasTier4Motion) {
-        mInsts[0].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_STATIC_NV;
-        mInsts[0].inst.data.staticInstance = t4Insts[0];
-        mInsts[1].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_STATIC_NV;
-        mInsts[1].inst.data.staticInstance = t4Insts[1];
-        mInsts[2].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_STATIC_NV;
-        mInsts[2].inst.data.staticInstance = t4Insts[2];
-        mInsts[3].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_MATRIX_MOTION_NV;
-        mInsts[3].inst.data.matrixMotionInstance.transformT0 = heroT0;
-        mInsts[3].inst.data.matrixMotionInstance.transformT1 = heroT1;
-        mInsts[3].inst.data.matrixMotionInstance.instanceCustomIndex = 4u;
-        mInsts[3].inst.data.matrixMotionInstance.mask = 0xFFu;
-        mInsts[3].inst.data.matrixMotionInstance.instanceShaderBindingTableRecordOffset = 0u;
-        mInsts[3].inst.data.matrixMotionInstance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-        mInsts[3].inst.data.matrixMotionInstance.accelerationStructureReference = tier4HeroSphereBlas.deviceAddress;
-        vkCmdUpdateBuffer(cmd, motionInstDevBuf.buffer, 0, sizeof(mInsts), mInsts);
+    uint32_t mInstCount = 0u;
+    if (needMotionBuild) {
+        for (uint32_t i = 0; i < instCount; ++i) {
+            if (t4Insts[i].instanceCustomIndex == 4u) {
+                mInsts[mInstCount].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_MATRIX_MOTION_NV;
+                mInsts[mInstCount].inst.data.matrixMotionInstance.transformT0 = heroT0;
+                mInsts[mInstCount].inst.data.matrixMotionInstance.transformT1 = heroT1;
+                mInsts[mInstCount].inst.data.matrixMotionInstance.instanceCustomIndex = 4u;
+                mInsts[mInstCount].inst.data.matrixMotionInstance.mask = 0xFFu;
+                mInsts[mInstCount].inst.data.matrixMotionInstance.instanceShaderBindingTableRecordOffset = 0u;
+                mInsts[mInstCount].inst.data.matrixMotionInstance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+                mInsts[mInstCount].inst.data.matrixMotionInstance.accelerationStructureReference = tier4HeroSphereBlas.deviceAddress;
+            } else {
+                mInsts[mInstCount].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_STATIC_NV;
+                mInsts[mInstCount].inst.data.staticInstance = t4Insts[i];
+            }
+            ++mInstCount;
+        }
+        vkCmdUpdateBuffer(cmd, motionInstDevBuf.buffer, 0, sizeof(MotionInstanceSlot) * mInstCount, mInsts);
     }
 
     barrierMem(
@@ -1540,14 +1473,11 @@ void RnlAccelerationStructures::updateTier4DynamicScene(
         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
 
     // Patch latest clasDynBlasAddrDevBuf (8 bytes) on GPU into instance 0 without CPU readback
-    {
+    if (instCount > 0u) {
         VkBufferCopy cpyT4{0, offsetof(VkAccelerationStructureInstanceKHR, accelerationStructureReference), sizeof(uint64_t)};
         vkCmdCopyBuffer(cmd, clasDynBlasAddrDevBuf.buffer, tier4TlasInstsDevBuf.buffer, 1, &cpyT4);
 
-        VkBufferCopy cpyPt{0, offsetof(VkPartitionedAccelerationStructureWriteInstanceDataNV, accelerationStructure), sizeof(uint64_t)};
-        vkCmdCopyBuffer(cmd, clasDynBlasAddrDevBuf.buffer, ptlasDynInstsDevBuf.buffer, 1, &cpyPt);
-
-        if (hasTier4Motion) {
+        if (needMotionBuild && mInstCount > 0u) {
             VkBufferCopy cpyMot{0, offsetof(VkAccelerationStructureMotionInstanceNV, data.staticInstance.accelerationStructureReference), sizeof(uint64_t)};
             vkCmdCopyBuffer(cmd, clasDynBlasAddrDevBuf.buffer, motionInstDevBuf.buffer, 1, &cpyMot);
         }
@@ -1572,13 +1502,13 @@ void RnlAccelerationStructures::updateTier4DynamicScene(
         bgi.pGeometries = &tGeom;
         bgi.dstAccelerationStructure = tier4Tlas.handle;
         bgi.scratchData.deviceAddress = tier4TlasScratchBuf.deviceAddress;
-        VkAccelerationStructureBuildRangeInfoKHR rng{4, 0, 0, 0};
+        VkAccelerationStructureBuildRangeInfoKHR rng{instCount, 0, 0, 0};
         const VkAccelerationStructureBuildRangeInfoKHR* pRng = &rng;
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &bgi, &pRng);
     }
 
-    // 5. Build Motion Blur TLAS
-    if (hasTier4Motion) {
+    // 5. Build Motion Blur TLAS when active (or on initial build)
+    if (needMotionBuild) {
         VkAccelerationStructureGeometryInstancesDataKHR instData{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
         instData.data.deviceAddress = motionInstDevBuf.deviceAddress;
         VkAccelerationStructureGeometryKHR tGeom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
@@ -1592,30 +1522,9 @@ void RnlAccelerationStructures::updateTier4DynamicScene(
         bgi.pGeometries = &tGeom;
         bgi.dstAccelerationStructure = motionTlas.handle;
         bgi.scratchData.deviceAddress = motionTlasScratchBuf.deviceAddress;
-        VkAccelerationStructureBuildRangeInfoKHR rng{4, 0, 0, 0};
+        VkAccelerationStructureBuildRangeInfoKHR rng{mInstCount, 0, 0, 0};
         const VkAccelerationStructureBuildRangeInfoKHR* pRng = &rng;
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &bgi, &pRng);
-    }
-
-    // 6. Build/Update Dynamic PTLAS
-    if (pfnCmdBuildPtlas) {
-        VkPartitionedAccelerationStructureFlagsNV ptFlags{VK_STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_FLAGS_NV};
-        ptFlags.enablePartitionTranslation = VK_TRUE;
-        VkPartitionedAccelerationStructureInstancesInputNV ptIn{VK_STRUCTURE_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_INSTANCES_INPUT_NV, &ptFlags};
-        ptIn.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-        ptIn.instanceCount = 4;
-        ptIn.maxInstancePerPartitionCount = 2;
-        ptIn.partitionCount = 3;
-        ptIn.maxInstanceInGlobalPartitionCount = 2;
-
-        VkBuildPartitionedAccelerationStructureInfoNV ptBuild{VK_STRUCTURE_TYPE_BUILD_PARTITIONED_ACCELERATION_STRUCTURE_INFO_NV};
-        ptBuild.input = ptIn;
-        ptBuild.srcAccelerationStructureData = 0;
-        ptBuild.dstAccelerationStructureData = ptlasDynBuf.deviceAddress;
-        ptBuild.scratchData = ptlasDynScratchBuf.deviceAddress;
-        ptBuild.srcInfos = ptlasDynCmdBuf.deviceAddress;
-        ptBuild.srcInfosCount = ptlasDynCountBuf.deviceAddress;
-        pfnCmdBuildPtlas(cmd, &ptBuild);
     }
 
     barrierMem(

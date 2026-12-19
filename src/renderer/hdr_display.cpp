@@ -44,11 +44,18 @@ struct alignas(16) HdrDisplayPushGpu {
 } // namespace
 
 bool HdrDisplayPass::init(const VkContext& ctx, const std::string& shaderDir, std::string* err) {
+    auto fail = [&](const char* msg) {
+        if (err && msg) *err = msg;
+        shutdown(ctx);
+        return false;
+    };
+
     vertMod_ = createShaderModuleFromFile(ctx.device, shaderDir + "/hdr_display_vert.spv");
     fragMod_ = createShaderModuleFromFile(ctx.device, shaderDir + "/hdr_display_frag.spv");
     compFragMod_ = createShaderModuleFromFile(ctx.device, shaderDir + "/hdr_display_composite_frag.spv");
     if (!vertMod_ || !fragMod_ || !compFragMod_) {
         if (err) *err = "Failed to load hdr_display SPIR-V shaders from " + shaderDir;
+        shutdown(ctx);
         return false;
     }
 
@@ -70,7 +77,9 @@ bool HdrDisplayPass::init(const VkContext& ctx, const std::string& shaderDir, st
     sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    if (vkCreateSampler(ctx.device, &sci, nullptr, &sampler_) != VK_SUCCESS) return false;
+    if (vkCreateSampler(ctx.device, &sci, nullptr, &sampler_) != VK_SUCCESS) {
+        return fail("HdrDisplayPass vkCreateSampler failed");
+    }
 
     VkDescriptorSetLayoutBinding bindings[4]{};
     bindings[0].binding = 0;
@@ -85,9 +94,12 @@ bool HdrDisplayPass::init(const VkContext& ctx, const std::string& shaderDir, st
     }
 
     VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dlci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
     dlci.bindingCount = 4;
     dlci.pBindings = bindings;
-    if (vkCreateDescriptorSetLayout(ctx.device, &dlci, nullptr, &dsl_) != VK_SUCCESS) return false;
+    if (vkCreateDescriptorSetLayout(ctx.device, &dlci, nullptr, &dsl_) != VK_SUCCESS) {
+        return fail("HdrDisplayPass vkCreateDescriptorSetLayout failed");
+    }
 
     VkPushConstantRange pcr{};
     pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -99,61 +111,35 @@ bool HdrDisplayPass::init(const VkContext& ctx, const std::string& shaderDir, st
     plci.pSetLayouts = &dsl_;
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
-    if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &pipeLayout_) != VK_SUCCESS) return false;
+    if (vkCreatePipelineLayout(ctx.device, &plci, nullptr, &pipeLayout_) != VK_SUCCESS) {
+        return fail("HdrDisplayPass vkCreatePipelineLayout failed");
+    }
 
-    VkDescriptorPoolSize poolSizes[2] = {
-        {VK_DESCRIPTOR_TYPE_SAMPLER, 2},
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8},
-    };
-    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 2;
-    dpci.poolSizeCount = 2;
-    dpci.pPoolSizes = poolSizes;
-    if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &descPool_) != VK_SUCCESS) return false;
-
-    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    dsai.descriptorPool = descPool_;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &dsl_;
-    if (vkAllocateDescriptorSets(ctx.device, &dsai, &descSet_) != VK_SUCCESS) return false;
-
-    VkDescriptorImageInfo sampInfo{};
-    sampInfo.sampler = sampler_;
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = descSet_;
-    w.dstBinding = 0;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-    w.pImageInfo = &sampInfo;
-    vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
-
-    return ensurePipeline(ctx, ctx.swapchainFormat);
+    if (ctx.swapchainFormat != VK_FORMAT_UNDEFINED && !ensurePipeline(ctx, ctx.swapchainFormat)) {
+        return fail("HdrDisplayPass initial pipeline creation failed");
+    }
+    return true;
 }
 
 void HdrDisplayPass::shutdown(const VkContext& ctx) {
     if (!ctx.device) return;
-    if (compPipe_) { vkDestroyPipeline(ctx.device, compPipe_, nullptr); compPipe_ = VK_NULL_HANDLE; }
-    if (pipe_) { vkDestroyPipeline(ctx.device, pipe_, nullptr); pipe_ = VK_NULL_HANDLE; }
-    if (descPool_) { vkDestroyDescriptorPool(ctx.device, descPool_, nullptr); descPool_ = VK_NULL_HANDLE; }
+    for (auto& fp : pipelines_) {
+        if (fp.compPipe) vkDestroyPipeline(ctx.device, fp.compPipe, nullptr);
+        if (fp.pipe) vkDestroyPipeline(ctx.device, fp.pipe, nullptr);
+    }
+    pipelines_.clear();
     if (pipeLayout_) { vkDestroyPipelineLayout(ctx.device, pipeLayout_, nullptr); pipeLayout_ = VK_NULL_HANDLE; }
     if (dsl_) { vkDestroyDescriptorSetLayout(ctx.device, dsl_, nullptr); dsl_ = VK_NULL_HANDLE; }
     if (sampler_) { vkDestroySampler(ctx.device, sampler_, nullptr); sampler_ = VK_NULL_HANDLE; }
     if (compFragMod_) { vkDestroyShaderModule(ctx.device, compFragMod_, nullptr); compFragMod_ = VK_NULL_HANDLE; }
     if (fragMod_) { vkDestroyShaderModule(ctx.device, fragMod_, nullptr); fragMod_ = VK_NULL_HANDLE; }
     if (vertMod_) { vkDestroyShaderModule(ctx.device, vertMod_, nullptr); vertMod_ = VK_NULL_HANDLE; }
-    pipeFormat_ = VK_FORMAT_UNDEFINED;
-    boundSrcView_ = VK_NULL_HANDLE;
-    boundHudlessView_ = VK_NULL_HANDLE;
-    boundUiView_ = VK_NULL_HANDLE;
 }
 
-bool HdrDisplayPass::ensurePipeline(const VkContext& ctx, VkFormat fmt) {
-    if (fmt == VK_FORMAT_UNDEFINED) return false;
-    if (pipe_ && compPipe_ && pipeFormat_ == fmt) return true;
-    if (pipe_ || compPipe_) {
-        vkDeviceWaitIdle(ctx.device);
-        if (compPipe_) { vkDestroyPipeline(ctx.device, compPipe_, nullptr); compPipe_ = VK_NULL_HANDLE; }
-        if (pipe_) { vkDestroyPipeline(ctx.device, pipe_, nullptr); pipe_ = VK_NULL_HANDLE; }
+const HdrDisplayPass::FormatPipelines* HdrDisplayPass::ensurePipeline(const VkContext& ctx, VkFormat fmt) {
+    if (fmt == VK_FORMAT_UNDEFINED || !vertMod_ || !fragMod_ || !compFragMod_ || !pipeLayout_) return nullptr;
+    for (const auto& fp : pipelines_) {
+        if (fp.format == fmt) return &fp;
     }
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -210,18 +196,19 @@ bool HdrDisplayPass::ensurePipeline(const VkContext& ctx, VkFormat fmt) {
     gpci.pDynamicState = &dy;
     gpci.layout = pipeLayout_;
 
-    if (vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe_) != VK_SUCCESS) {
-        return false;
+    FormatPipelines fp{};
+    fp.format = fmt;
+    if (vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gpci, nullptr, &fp.pipe) != VK_SUCCESS) {
+        return nullptr;
     }
     stages[1].module = compFragMod_;
     stages[1].pName = "fsCompositeUi";
-    if (vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gpci, nullptr, &compPipe_) != VK_SUCCESS) {
-        vkDestroyPipeline(ctx.device, pipe_, nullptr);
-        pipe_ = VK_NULL_HANDLE;
-        return false;
+    if (vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gpci, nullptr, &fp.compPipe) != VK_SUCCESS) {
+        vkDestroyPipeline(ctx.device, fp.pipe, nullptr);
+        return nullptr;
     }
-    pipeFormat_ = fmt;
-    return true;
+    pipelines_.push_back(fp);
+    return &pipelines_.back();
 }
 
 void HdrDisplayPass::draw(
@@ -233,23 +220,10 @@ void HdrDisplayPass::draw(
     VkExtent2D dstExtent,
     const HdrDisplaySettings& cfg)
 {
-    if (!ensurePipeline(ctx, dstFormat) || srcHdr.view == VK_NULL_HANDLE || dstExtent.width == 0 || dstExtent.height == 0) {
+    const FormatPipelines* fp = ensurePipeline(ctx, dstFormat);
+    if (!fp || srcHdr.view == VK_NULL_HANDLE || srcHdr.width == 0 || srcHdr.height == 0 ||
+        dstView == VK_NULL_HANDLE || dstExtent.width == 0 || dstExtent.height == 0) {
         return;
-    }
-
-    if (boundSrcView_ != srcHdr.view) {
-        VkDescriptorImageInfo imgInfo{VK_NULL_HANDLE, srcHdr.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet writes[3]{};
-        writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &imgInfo, nullptr, nullptr};
-        uint32_t wCnt = 1;
-        if (boundHudlessView_ == VK_NULL_HANDLE) {
-            writes[wCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &imgInfo, nullptr, nullptr};
-        }
-        if (boundUiView_ == VK_NULL_HANDLE) {
-            writes[wCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 3, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &imgInfo, nullptr, nullptr};
-        }
-        vkUpdateDescriptorSets(ctx.device, wCnt, writes, 0, nullptr);
-        boundSrcView_ = srcHdr.view;
     }
 
     float scale = std::min(float(dstExtent.width) / float(srcHdr.width), float(dstExtent.height) / float(srcHdr.height));
@@ -289,9 +263,16 @@ void HdrDisplayPass::draw(
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &att;
 
+    VkDescriptorImageInfo sampInfo{sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkDescriptorImageInfo imgInfo{VK_NULL_HANDLE, srcHdr.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[2]{
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &sampInfo, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &imgInfo, nullptr, nullptr},
+    };
+
     vkCmdBeginRendering(cmd, &ri);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout_, 0, 1, &descSet_, 0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fp->pipe);
+    vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout_, 0, 2, writes);
 
     VkViewport vp{0.0f, 0.0f, float(dstExtent.width), float(dstExtent.height), 0.0f, 1.0f};
     VkRect2D sc{{0, 0}, dstExtent};
@@ -312,20 +293,10 @@ void HdrDisplayPass::compositeUi(
     VkExtent2D dstExtent,
     const HdrDisplaySettings& cfg)
 {
-    if (!ensurePipeline(ctx, dstFormat) || hudlessImg.view == VK_NULL_HANDLE || uiImg.view == VK_NULL_HANDLE ||
-        dstExtent.width == 0 || dstExtent.height == 0) {
+    const FormatPipelines* fp = ensurePipeline(ctx, dstFormat);
+    if (!fp || hudlessImg.view == VK_NULL_HANDLE || uiImg.view == VK_NULL_HANDLE ||
+        dstView == VK_NULL_HANDLE || dstExtent.width == 0 || dstExtent.height == 0) {
         return;
-    }
-    if (boundHudlessView_ != hudlessImg.view || boundUiView_ != uiImg.view) {
-        VkDescriptorImageInfo iHud{VK_NULL_HANDLE, hudlessImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo iUi{VK_NULL_HANDLE, uiImg.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet writes[2]{
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &iHud, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet_, 3, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &iUi, nullptr, nullptr},
-        };
-        vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
-        boundHudlessView_ = hudlessImg.view;
-        boundUiView_ = uiImg.view;
     }
 
     uint32_t outMode = 0u;
@@ -349,9 +320,18 @@ void HdrDisplayPass::compositeUi(
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &att;
 
+    VkDescriptorImageInfo sampInfo{sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkDescriptorImageInfo iHud{VK_NULL_HANDLE, hudlessImg.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo iUi{VK_NULL_HANDLE, uiImg.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[3]{
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &sampInfo, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &iHud, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &iUi, nullptr, nullptr},
+    };
+
     vkCmdBeginRendering(cmd, &ri);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, compPipe_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout_, 0, 1, &descSet_, 0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fp->compPipe);
+    vkCmdPushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout_, 0, 3, writes);
 
     VkViewport vp{0.0f, 0.0f, float(dstExtent.width), float(dstExtent.height), 0.0f, 1.0f};
     VkRect2D sc{{0, 0}, dstExtent};

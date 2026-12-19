@@ -13,13 +13,13 @@ namespace {
 // CIE 1931 2-degree standard observer CMFs (380..780 nm, 5 nm steps, 81 bins)
 constexpr float kCieX[81] = {
     0.0014f, 0.0022f, 0.0042f, 0.0076f, 0.0143f, 0.0232f, 0.0435f, 0.0776f, 0.1344f, 0.2148f,
-    0.2839f, 0.3285f, 0.3483f, 0.3362f, 0.2908f, 0.2511f, 0.1954f, 0.1421f, 0.0956f, 0.0580f,
-    0.0320f, 0.0147f, 0.0049f, 0.0024f, 0.0093f, 0.0291f, 0.0633f, 0.1096f, 0.1655f, 0.2257f,
-    0.2904f, 0.3597f, 0.4334f, 0.5121f, 0.5945f, 0.6784f, 0.7621f, 0.8425f, 0.9163f, 0.9786f,
-    1.0263f, 1.0567f, 1.0622f, 1.0456f, 1.0026f, 0.9384f, 0.8544f, 0.7514f, 0.6424f, 0.5419f,
-    0.4479f, 0.3608f, 0.2835f, 0.2187f, 0.1649f, 0.1212f, 0.0874f, 0.0636f, 0.0468f, 0.0329f,
-    0.0227f, 0.0158f, 0.0114f, 0.0081f, 0.0058f, 0.0041f, 0.0029f, 0.0020f, 0.0014f, 0.0010f,
-    0.0007f, 0.0005f, 0.0003f, 0.0002f, 0.0002f, 0.0001f, 0.0001f, 0.0001f, 0.0000f, 0.0000f,
+    0.2839f, 0.3285f, 0.3483f, 0.3481f, 0.3362f, 0.3187f, 0.2908f, 0.2511f, 0.1954f, 0.1421f,
+    0.0956f, 0.0580f, 0.0320f, 0.0147f, 0.0049f, 0.0024f, 0.0093f, 0.0291f, 0.0633f, 0.1096f,
+    0.1655f, 0.2257f, 0.2904f, 0.3597f, 0.4334f, 0.5121f, 0.5945f, 0.6784f, 0.7621f, 0.8425f,
+    0.9163f, 0.9786f, 1.0263f, 1.0567f, 1.0622f, 1.0456f, 1.0026f, 0.9384f, 0.8544f, 0.7514f,
+    0.6424f, 0.5419f, 0.4479f, 0.3608f, 0.2835f, 0.2187f, 0.1649f, 0.1212f, 0.0874f, 0.0636f,
+    0.0468f, 0.0329f, 0.0227f, 0.0158f, 0.0114f, 0.0081f, 0.0058f, 0.0041f, 0.0029f, 0.0020f,
+    0.0014f, 0.0010f, 0.0007f, 0.0005f, 0.0003f, 0.0002f, 0.0002f, 0.0001f, 0.0001f, 0.0001f,
     0.0000f
 };
 constexpr float kCieY[81] = {
@@ -35,11 +35,11 @@ constexpr float kCieY[81] = {
 };
 constexpr float kCieZ[81] = {
     0.0065f, 0.0105f, 0.0201f, 0.0362f, 0.0679f, 0.1102f, 0.2074f, 0.3713f, 0.6456f, 1.0391f,
-    1.3856f, 1.6230f, 1.7471f, 1.7721f, 1.6692f, 1.5281f, 1.2876f, 1.0419f, 0.8130f, 0.6162f,
-    0.4652f, 0.3533f, 0.2720f, 0.2123f, 0.1582f, 0.1117f, 0.0782f, 0.0573f, 0.0422f, 0.0298f,
-    0.0203f, 0.0134f, 0.0087f, 0.0057f, 0.0039f, 0.0027f, 0.0021f, 0.0018f, 0.0017f, 0.0014f,
-    0.0011f, 0.0010f, 0.0008f, 0.0006f, 0.0003f, 0.0002f, 0.0002f, 0.0002f, 0.0002f, 0.0001f,
-    0.0001f, 0.0001f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f,
+    1.3856f, 1.6230f, 1.7471f, 1.7826f, 1.7721f, 1.7441f, 1.6692f, 1.5281f, 1.2876f, 1.0419f,
+    0.8130f, 0.6162f, 0.4652f, 0.3533f, 0.2720f, 0.2123f, 0.1582f, 0.1117f, 0.0782f, 0.0573f,
+    0.0422f, 0.0298f, 0.0203f, 0.0134f, 0.0087f, 0.0057f, 0.0039f, 0.0027f, 0.0021f, 0.0018f,
+    0.0017f, 0.0014f, 0.0011f, 0.0010f, 0.0008f, 0.0006f, 0.0003f, 0.0002f, 0.0002f, 0.0002f,
+    0.0002f, 0.0001f, 0.0001f, 0.0001f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f,
     0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f,
     0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f, 0.0000f,
     0.0000f
@@ -263,8 +263,9 @@ std::array<float, 3> RnlSpectralLut::testRoundTripRec709(const SpectralLutData& 
 }
 
 bool RnlSpectralLut::upload(const VkContext& ctx, const std::string& cachePath, std::string* err) {
+    destroy(ctx);
     SpectralLutData lut;
-    constexpr uint32_t kCacheMagic = 0x4A483032u;
+    constexpr uint32_t kCacheMagic = 0x4A483033u; // bumped after CIE 1931 445/455 nm fix
     const size_t expectedFloats = size_t(SpectralLutData::kDim) * SpectralLutData::kDim * SpectralLutData::kDim * 4u;
     const size_t expectedBytes = expectedFloats * sizeof(float);
     bool loaded = false;
@@ -274,10 +275,10 @@ bool RnlSpectralLut::upload(const VkContext& ctx, const std::string& cachePath, 
             ifs.seekg(0);
             uint32_t magic = 0;
             ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-            if (magic == kCacheMagic) {
+            if (ifs && magic == kCacheMagic) {
                 lut.coeffsRgba.resize(expectedFloats);
                 ifs.read(reinterpret_cast<char*>(lut.coeffsRgba.data()), expectedBytes);
-                loaded = true;
+                loaded = static_cast<bool>(ifs);
             }
         }
     }
@@ -313,6 +314,12 @@ bool RnlSpectralLut::upload(const VkContext& ctx, const std::string& cachePath, 
     AllocatedBuffer staging = ctx.createBuffer(
         expectedBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+    if (!staging.buffer || !staging.allocInfo.pMappedData) {
+        ctx.destroyBuffer(staging);
+        destroy(ctx);
+        if (err) *err = "createBuffer(SpectralLut staging) failed";
+        return false;
+    }
     std::memcpy(staging.allocInfo.pMappedData, lut.coeffsRgba.data(), expectedBytes);
     vmaFlushAllocation(ctx.allocator, staging.allocation, 0, expectedBytes);
 
@@ -337,7 +344,11 @@ bool RnlSpectralLut::upload(const VkContext& ctx, const std::string& cachePath, 
     ivci.viewType = VK_IMAGE_VIEW_TYPE_3D;
     ivci.format = VK_FORMAT_R32G32B32A32_SFLOAT;
     ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCreateImageView(ctx.device, &ivci, nullptr, &view);
+    if (vkCreateImageView(ctx.device, &ivci, nullptr, &view) != VK_SUCCESS) {
+        destroy(ctx);
+        if (err) *err = "vkCreateImageView(SpectralLut 3D) failed";
+        return false;
+    }
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = VK_FILTER_LINEAR;
@@ -346,7 +357,11 @@ bool RnlSpectralLut::upload(const VkContext& ctx, const std::string& cachePath, 
     sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    vkCreateSampler(ctx.device, &sci, nullptr, &sampler);
+    if (vkCreateSampler(ctx.device, &sci, nullptr, &sampler) != VK_SUCCESS) {
+        destroy(ctx);
+        if (err) *err = "vkCreateSampler(SpectralLut 3D) failed";
+        return false;
+    }
     return true;
 }
 

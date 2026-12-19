@@ -138,6 +138,7 @@ public:
     DisplayHdrInfo queryDisplayHdrInfo() const;
     const DisplayHdrInfo& displayHdr() const { return displayHdr_; }
     bool setWindowsHdrEnabled(bool enable);
+    bool restoreInitialWindowsHdr();
     void applyHdrMetadata(float maxNits, float paperWhiteNits);
 
     AllocatedBuffer createBuffer(
@@ -218,9 +219,15 @@ public:
 private:
     bool initialized_ = false;
     bool streamlineActive_ = false;
+    bool glfwInitialized_ = false;
+    bool hasGetSurfaceCaps2_ = false;
+    void* slInterposerModOwned_ = nullptr;
     bool fullscreen_ = false;
     bool initialOsHdrEnabled_ = false;
     bool osHdrModified_ = false;
+    uint32_t modifiedHdrAdapterLow_ = 0;
+    int32_t modifiedHdrAdapterHigh_ = 0;
+    uint32_t modifiedHdrTargetId_ = 0;
     DisplayHdrInfo displayHdr_{};
     int windowedX_ = 100;
     int windowedY_ = 100;

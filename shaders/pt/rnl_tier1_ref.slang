@@ -154,6 +154,11 @@ float3 sampleEnvImportanceDir(inout uint seed, out float pdf)
 
     bool ok;
     float3 d = probeUvTopDownToDir(uv, ok);
+    if (!ok)
+    {
+        float2 centerUv = float2((float(px) + 0.5f) / float(pw), (float(py) + 0.5f) / float(ph));
+        d = probeUvTopDownToDir(centerUv, ok);
+    }
     pdf = max(1e-7f, gProbeAlias[chosen].pdf);
     return d;
 }
@@ -223,7 +228,16 @@ void rgTier1Ref()
             {
                 float3 envPt = intersectBoxEnvPoint(ro, rd, gParams.boxEnvMin.xyz, gParams.boxEnvMax.xyz);
                 float3 envRad = sampleProbeTier(useRawRef, useRawRef ? envPt : rd);
-                L += throughput * envRad;
+                if (prevWasSpecularOrPrimary)
+                {
+                    L += throughput * envRad;
+                }
+                else
+                {
+                    float pdfLight = envPdfSolidAngle(rd);
+                    float wBsdf = (prevBsdfPdf * prevBsdfPdf) / max(1e-12f, prevBsdfPdf * prevBsdfPdf + pdfLight * pdfLight);
+                    L += throughput * envRad * wBsdf;
+                }
                 break;
             }
 
@@ -243,7 +257,7 @@ void rgTier1Ref()
                 }
                 else
                 {
-                    float pdfLight = envPdfSolidAngle(normalize(envSampleCoord));
+                    float pdfLight = envPdfSolidAngle(rd);
                     float wBsdf = (prevBsdfPdf * prevBsdfPdf) / max(1e-12f, prevBsdfPdf * prevBsdfPdf + pdfLight * pdfLight);
                     L += throughput * envRad * wBsdf;
                 }
@@ -259,7 +273,7 @@ void rgTier1Ref()
 
             if (mat.type == MAT_DIELECTRIC)
             {
-                bool entering = (insideSphereIdx != hit.sphereIdx) && (dot(rd, hit.geomNormal) < 0.0f);
+                bool entering = (hit.sphereIdx >= 0) ? (insideSphereIdx != hit.sphereIdx) : (dot(rd, hit.geomNormal) < 0.0f);
                 float3 n = entering ? hit.geomNormal : -hit.geomNormal;
                 float cos1 = clamp(abs(dot(rd, n)), 0.0f, 1.0f);
                 float ior = mat.specularity;

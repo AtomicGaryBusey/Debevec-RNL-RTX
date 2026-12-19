@@ -184,14 +184,18 @@ float4 fsCompositeUi(VsOut input) : SV_Target0
     }
 
     float3 uiStraightSrgb = clamp(ui.rgb / max(a, 1e-4f), float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f));
-    float3 uiLin709 = srgbToLinearDisp(uiStraightSrgb) * 220.0f;
+    float maxNits = max(80.0f, pc.maxNits);
+    float uiWhite = clamp(pc.paperWhiteNits, 80.0f, maxNits);
+    float3 uiLin709 = srgbToLinearDisp(uiStraightSrgb) * uiWhite;
     if (pc.outMode == 2u)
     {
         float3 hudNits2020 = pqToLinearNits(hud.rgb);
         float3 uiNits2020 = max(float3(0.0f, 0.0f, 0.0f), bt709ToBt2020(uiLin709));
-        return float4(linearNitsToPq(hudNits2020 * (1.0f - a) + uiNits2020 * a), 1.0f);
+        float3 compNits = min(hudNits2020 * (1.0f - a) + uiNits2020 * a, float3(maxNits, maxNits, maxNits));
+        return float4(linearNitsToPq(compNits), 1.0f);
     }
 
     float3 uiScRgb = (uiLin709 / 80.0f) * a;
-    return float4(hud.rgb * (1.0f - a) + uiScRgb, 1.0f);
+    float maxScRgb = maxNits / 80.0f;
+    return float4(min(hud.rgb * (1.0f - a) + uiScRgb, float3(maxScRgb, maxScRgb, maxScRgb)), 1.0f);
 }

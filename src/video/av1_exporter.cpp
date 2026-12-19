@@ -21,7 +21,7 @@ namespace rnl {
 namespace {
 
 uint32_t alignUp(uint32_t v, uint32_t a) {
-    return (a > 1u) ? ((v + a - 1u) & ~(a - 1u)) : v;
+    return (a > 1u) ? (((v + a - 1u) / a) * a) : v;
 }
 
 std::vector<uint32_t> loadSpvWords(const std::string& path) {
@@ -157,7 +157,7 @@ bool Av1Exporter::createP010Pipeline(
         qdci.bindingCount = 3; qdci.pBindings = qb;
         vkCreateDescriptorSetLayout(ctx.device, &qdci, nullptr, &qMapDsl_);
 
-        VkPushConstantRange qpcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
+        VkPushConstantRange qpcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 52};
         VkPipelineLayoutCreateInfo qplci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         qplci.setLayoutCount = 1; qplci.pSetLayouts = &qMapDsl_;
         qplci.pushConstantRangeCount = 1; qplci.pPushConstantRanges = &qpcr;
@@ -168,15 +168,20 @@ bool Av1Exporter::createP010Pipeline(
             VkShaderModuleCreateInfo qsmci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             qsmci.codeSize = qwords.size() * 4; qsmci.pCode = qwords.data();
             VkShaderModule qsm = VK_NULL_HANDLE;
-            vkCreateShaderModule(ctx.device, &qsmci, nullptr, &qsm);
-            VkComputePipelineCreateInfo qcpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            qcpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, qsm, "csAv1QMap", nullptr};
-            qcpci.layout = qMapPipeLayout_;
-            if (vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &qcpci, nullptr, &qMapPipeline_) == VK_SUCCESS) {
-                dsai.pSetLayouts = &qMapDsl_;
-                vkAllocateDescriptorSets(ctx.device, &dsai, &qMapSet_);
+            if (vkCreateShaderModule(ctx.device, &qsmci, nullptr, &qsm) == VK_SUCCESS) {
+                VkComputePipelineCreateInfo qcpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                qcpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, qsm, "csAv1QMap", nullptr};
+                qcpci.layout = qMapPipeLayout_;
+                if (vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &qcpci, nullptr, &qMapPipeline_) == VK_SUCCESS) {
+                    dsai.pSetLayouts = &qMapDsl_;
+                    if (vkAllocateDescriptorSets(ctx.device, &dsai, &qMapSet_) != VK_SUCCESS) {
+                        qMapSet_ = VK_NULL_HANDLE;
+                        vkDestroyPipeline(ctx.device, qMapPipeline_, nullptr);
+                        qMapPipeline_ = VK_NULL_HANDLE;
+                    }
+                }
+                vkDestroyShaderModule(ctx.device, qsm, nullptr);
             }
-            vkDestroyShaderModule(ctx.device, qsm, nullptr);
         }
     }
     return true;
@@ -206,6 +211,12 @@ bool Av1Exporter::initVulkanVideoSession(const VkContext& ctx, std::string* err)
         return false;
     }
 
+    if (cfg_.width < vidCaps.minCodedExtent.width || cfg_.height < vidCaps.minCodedExtent.height ||
+        cfg_.width > vidCaps.maxCodedExtent.width || cfg_.height > vidCaps.maxCodedExtent.height) {
+        if (err) *err = "Requested AV1 video extent outside device minCodedExtent/maxCodedExtent";
+        return false;
+    }
+
     minBitstreamOffsetAlign_ = std::max<VkDeviceSize>(256u, vidCaps.minBitstreamBufferOffsetAlignment);
     minBitstreamSizeAlign_ = std::max<VkDeviceSize>(256u, vidCaps.minBitstreamBufferSizeAlignment);
     uint32_t alignW = std::max({2u, vidCaps.pictureAccessGranularity.width, av1Caps.codedPictureAlignment.width});
@@ -215,7 +226,7 @@ bool Av1Exporter::initVulkanVideoSession(const VkContext& ctx, std::string* err)
 
     qIndexIntra_ = std::clamp(cfg_.constantQIndex, av1Caps.minQIndex, av1Caps.maxQIndex);
     qIndexInter_ = std::clamp(cfg_.constantQIndex + 4u, av1Caps.minQIndex, av1Caps.maxQIndex);
-    av1LevelIdx_ = (cfg_.width > 2048u) ? 13u : 9u; // 5.1 (4K) or 4.1 (1080p)
+    av1LevelIdx_ = static_cast<uint8_t>(std::min<uint32_t>((cfg_.width > 2048u) ? 13u : 9u, uint32_t(av1Caps.maxLevel))); // 5.1 (4K) or 4.1 (1080p)
 
     // Query supported 10-bit P010 format for SRC & DPB & Quantization Delta Map
     VkVideoProfileListInfoKHR profList{VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR};
@@ -223,12 +234,13 @@ bool Av1Exporter::initVulkanVideoSession(const VkContext& ctx, std::string* err)
     profList.pProfiles = &prof;
 
     VkVideoEncodeAV1SuperblockSizeFlagsKHR qMapCompatSb = 0;
+    VkImageCreateFlags qMapImgFlags = 0;
     useQMap_ = false;
-    if (qMapPipeline_ != VK_NULL_HANDLE && ctx.caps.hasAv1QuantMap &&
+    if (qMapPipeline_ != VK_NULL_HANDLE && qMapSet_ != VK_NULL_HANDLE && ctx.caps.hasAv1QuantMap &&
         ctx.caps.av1QuantMapTexelW > 0 && ctx.caps.av1QuantMapTexelH > 0 &&
         av1QMapCaps.minQIndexDelta < av1QMapCaps.maxQIndexDelta) {
         VkPhysicalDeviceVideoFormatInfoKHR vfi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR, &profList};
-        vfi.imageUsage = VK_IMAGE_USAGE_VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR;
+        vfi.imageUsage = VK_IMAGE_USAGE_VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         uint32_t cnt = 0;
         vkGetPhysicalDeviceVideoFormatPropertiesKHR(ctx.physicalDevice, &vfi, &cnt, nullptr);
         if (cnt > 0) {
@@ -245,14 +257,16 @@ bool Av1Exporter::initVulkanVideoSession(const VkContext& ctx, std::string* err)
                     qp[i].quantizationMapTexelSize.width > 0 && qp[i].quantizationMapTexelSize.height > 0) {
                     qMapTexelW_ = qp[i].quantizationMapTexelSize.width;
                     qMapTexelH_ = qp[i].quantizationMapTexelSize.height;
-                    qMapW_ = (codedW_ + qMapTexelW_ - 1u) / qMapTexelW_;
-                    qMapH_ = (codedH_ + qMapTexelH_ - 1u) / qMapTexelH_;
+                    // VUID-vkCmdEncodeVideoKHR-pNext-10316: extent must match ceil(srcRes.codedExtent / texelSize)
+                    qMapW_ = (cfg_.width + qMapTexelW_ - 1u) / qMapTexelW_;
+                    qMapH_ = (cfg_.height + qMapTexelH_ - 1u) / qMapTexelH_;
                     if (qMapW_ <= qMapCaps.maxQuantizationMapExtent.width &&
                         qMapH_ <= qMapCaps.maxQuantizationMapExtent.height) {
                         qMapMinDelta_ = av1QMapCaps.minQIndexDelta;
                         qMapMaxDelta_ = av1QMapCaps.maxQIndexDelta;
                         qMapRowStride_ = alignUp(qMapW_, 4u);
                         qMapCompatSb = av1qp[i].compatibleSuperblockSizes;
+                        qMapImgFlags = props[i].imageCreateFlags;
                         useQMap_ = true;
                         break;
                     }
@@ -357,7 +371,7 @@ bool Av1Exporter::initVulkanVideoSession(const VkContext& ctx, std::string* err)
     colorCfg.color_primaries = STD_VIDEO_AV1_COLOR_PRIMARIES_BT_2020;
     colorCfg.transfer_characteristics = STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_SMPTE_2084;
     colorCfg.matrix_coefficients = STD_VIDEO_AV1_MATRIX_COEFFICIENTS_BT_2020_NCL;
-    colorCfg.chroma_sample_position = STD_VIDEO_AV1_CHROMA_SAMPLE_POSITION_UNKNOWN;
+    colorCfg.chroma_sample_position = STD_VIDEO_AV1_CHROMA_SAMPLE_POSITION_VERTICAL;
 
     StdVideoAV1TimingInfo timing{};
     timing.flags.equal_picture_interval = 1;
@@ -401,6 +415,7 @@ bool Av1Exporter::initVulkanVideoSession(const VkContext& ctx, std::string* err)
     av1SpCi.pStdOperatingPoints = &opInfo;
 
     VkVideoSessionParametersCreateInfoKHR spCi{VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR, &av1SpCi};
+    spCi.flags = useQMap_ ? VK_VIDEO_SESSION_PARAMETERS_CREATE_QUANTIZATION_MAP_COMPATIBLE_BIT_KHR : 0u;
     spCi.videoSession = videoSession_;
     if (vkCreateVideoSessionParametersKHR(ctx.device, &spCi, nullptr, &videoParams_) != VK_SUCCESS) {
         if (err) *err = "vkCreateVideoSessionParametersKHR(AV1) failed";
@@ -459,10 +474,43 @@ bool Av1Exporter::initVulkanVideoSession(const VkContext& ctx, std::string* err)
         if (err) *err = "Failed creating AV1 P010 VIDEO_ENCODE_SRC image";
         return false;
     }
-    for (uint32_t i = 0; i < kDpbCount; ++i) {
-        if (!createVidImg(codedW_, codedH_, VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR, dpbFlags, dpbFmt, dpbImages_[i], dpbViews_[i], dpbAllocs_[i], false)) {
-            if (err) *err = "Failed creating AV1 DPB image";
+    separateDpbImages_ = (vidCaps.flags & VK_VIDEO_CAPABILITY_SEPARATE_REFERENCE_IMAGES_BIT_KHR) != 0u;
+    if (separateDpbImages_) {
+        for (uint32_t i = 0; i < kDpbCount; ++i) {
+            if (!createVidImg(codedW_, codedH_, VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR, dpbFlags, dpbFmt, dpbImages_[i], dpbViews_[i], dpbAllocs_[i], false)) {
+                if (err) *err = "Failed creating AV1 DPB image";
+                return false;
+            }
+        }
+    } else {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &profList};
+        ici.flags = dpbFlags;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = dpbFmt;
+        ici.extent = {codedW_, codedH_, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = kDpbCount;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (vmaCreateImage(ctx.allocator, &ici, &aci, &dpbImages_[0], &dpbAllocs_[0], nullptr) != VK_SUCCESS) {
+            if (err) *err = "Failed creating layered AV1 DPB image";
             return false;
+        }
+        for (uint32_t i = 0; i < kDpbCount; ++i) {
+            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            ivci.image = dpbImages_[0];
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            ivci.format = dpbFmt;
+            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, i, 1};
+            if (vkCreateImageView(ctx.device, &ivci, nullptr, &dpbViews_[i]) != VK_SUCCESS) {
+                if (err) *err = "Failed creating layered AV1 DPB view";
+                return false;
+            }
         }
     }
     if (useQMap_) {
@@ -471,22 +519,35 @@ bool Av1Exporter::initVulkanVideoSession(const VkContext& ctx, std::string* err)
             std::max<VkDeviceSize>(256u, packedBytes),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-        if (!createVidImg(qMapW_, qMapH_,
+        if (!qMapPackedBuf_.buffer || !createVidImg(qMapW_, qMapH_,
                 VK_IMAGE_USAGE_VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                0, VK_FORMAT_R8_SINT, qMapImage_, qMapView_, qMapAlloc_, true)) {
+                qMapImgFlags, VK_FORMAT_R8_SINT, qMapImage_, qMapView_, qMapAlloc_, true)) {
             useQMap_ = false;
             ctx.destroyBuffer(qMapPackedBuf_);
         }
     }
 
-    // Host-cached bitstream output buffer (zero-copy readback)
+    // Host-cached bitstream output buffer chained with VkVideoProfileListInfoKHR (VUID-04814/08201)
     VkDeviceSize bsBytes = std::max<VkDeviceSize>(16u * 1024u * 1024u, alignUp(codedW_ * codedH_ * 2u, uint32_t(minBitstreamSizeAlign_)));
-    bitstreamBuf_ = ctx.createBuffer(
-        bsBytes,
-        VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR,
-        VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-        VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
-        true);
+    {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &profList};
+        bci.size = bsBytes;
+        bci.usage = VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        if (ctx.caps.memTypeHostCached != UINT32_MAX) {
+            aci.memoryTypeBits = (1u << ctx.caps.memTypeHostCached);
+        }
+        bitstreamBuf_ = {};
+        if (vmaCreateBuffer(ctx.allocator, &bci, &aci, &bitstreamBuf_.buffer, &bitstreamBuf_.allocation, &bitstreamBuf_.allocInfo) != VK_SUCCESS ||
+            !bitstreamBuf_.allocInfo.pMappedData) {
+            if (err) *err = "Failed allocating AV1 bitstream buffer";
+            return false;
+        }
+        bitstreamBuf_.size = bsBytes;
+    }
 
     VkQueryPoolVideoEncodeFeedbackCreateInfoKHR fbInfo{VK_STRUCTURE_TYPE_QUERY_POOL_VIDEO_ENCODE_FEEDBACK_CREATE_INFO_KHR, &prof};
     fbInfo.encodeFeedbackFlags =
@@ -570,10 +631,16 @@ bool Av1Exporter::openMuxer(const std::vector<uint8_t>& seqHdrObu, std::string* 
     // av1C 4-byte config record + hardware sequence header OBU
     const size_t extraSz = 4 + seqHdrObu.size();
     cp->extradata = static_cast<uint8_t*>(av_mallocz(extraSz + AV_INPUT_BUFFER_PADDING_SIZE));
+    if (!cp->extradata) {
+        avformat_free_context(m->fmt);
+        delete m;
+        if (err) *err = "av_mallocz failed for av1C extradata";
+        return false;
+    }
     cp->extradata_size = static_cast<int>(extraSz);
     cp->extradata[0] = 0x81; // marker=1, version=1
     cp->extradata[1] = static_cast<uint8_t>(av1LevelIdx_ & 0x1F); // profile=0 Main
-    cp->extradata[2] = 0x4C; // high_bitdepth=1, twelve_bit=0, mono=0, subsampling_x=1, subsampling_y=1, csp=0
+    cp->extradata[2] = 0x4D; // high_bitdepth=1, twelve_bit=0, mono=0, subsampling_x=1, subsampling_y=1, csp=1 (VERTICAL/LEFT)
     cp->extradata[3] = 0x00;
     if (!seqHdrObu.empty()) {
         std::memcpy(cp->extradata + 4, seqHdrObu.data(), seqHdrObu.size());
@@ -636,14 +703,23 @@ bool Av1Exporter::open(
     const Av1ExportConfig& cfg,
     std::string* err)
 {
+    if (isOpen_) close(ctx);
     cfg_ = cfg;
+    cfg_.fps = std::max(1u, cfg_.fps);
+    if (cfg_.width < 16u || cfg_.height < 16u) {
+        if (err) *err = "Invalid AV1 export dimensions";
+        return false;
+    }
     frameIndex_ = 0;
     totalBytes_ = 0;
     dpbSlotPing_ = 0;
     dpbInitialized_ = false;
+    separateDpbImages_ = true;
     boundHdrView_ = VK_NULL_HANDLE;
+    useQMap_ = false;
 
     if (!createP010Pipeline(ctx, shaderDir, assets.creditsTex.width, assets.creditsTex.height, err)) {
+        close(ctx);
         return false;
     }
     if (!initVulkanVideoSession(ctx, err)) {
@@ -758,9 +834,10 @@ bool Av1Exporter::submitFrame(
             int32_t minDelta, maxDelta;
             float creditsAlpha;
             uint32_t creditsW, creditsH;
+            float exposureScale;
         } qPush{
             cfg_.width, cfg_.height, qMapW_, qMapH_, qMapRowStride_, qMapTexelW_, qMapTexelH_,
-            qMapMinDelta_, qMapMaxDelta_, creditsAlpha, creditsW_, creditsH_
+            qMapMinDelta_, qMapMaxDelta_, creditsAlpha, creditsW_, creditsH_, cfg_.exposureScale
         };
         vkCmdBindPipeline(gfxCmd_, VK_PIPELINE_BIND_POINT_COMPUTE, qMapPipeline_);
         vkCmdBindDescriptorSets(gfxCmd_, VK_PIPELINE_BIND_POINT_COMPUTE, qMapPipeLayout_, 0, 1, &qMapSet_, 0, nullptr);
@@ -826,18 +903,42 @@ bool Av1Exporter::submitFrame(
     vkBeginCommandBuffer(encCmd_, &cbbi);
 
     if (!dpbInitialized_) {
-        VkImageMemoryBarrier2 dpbBars[kDpbCount]{};
-        for (uint32_t i = 0; i < kDpbCount; ++i) {
-            setImgBar(dpbBars[i], dpbImages_[i], VK_IMAGE_ASPECT_COLOR_BIT,
+        if (separateDpbImages_) {
+            VkImageMemoryBarrier2 dpbBars[kDpbCount]{};
+            for (uint32_t i = 0; i < kDpbCount; ++i) {
+                setImgBar(dpbBars[i], dpbImages_[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR, VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR,
+                    VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR);
+            }
+            VkDependencyInfo dpbDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dpbDep.imageMemoryBarrierCount = kDpbCount;
+            dpbDep.pImageMemoryBarriers = dpbBars;
+            vkCmdPipelineBarrier2(encCmd_, &dpbDep);
+        } else {
+            VkImageMemoryBarrier2 dpbBar{};
+            setImgBar(dpbBar, dpbImages_[0], VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED,
                 VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR, VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR,
                 VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR);
+            dpbBar.subresourceRange.layerCount = kDpbCount;
+            VkDependencyInfo dpbDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dpbDep.imageMemoryBarrierCount = 1;
+            dpbDep.pImageMemoryBarriers = &dpbBar;
+            vkCmdPipelineBarrier2(encCmd_, &dpbDep);
         }
-        VkDependencyInfo dpbDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        dpbDep.imageMemoryBarrierCount = kDpbCount;
-        dpbDep.pImageMemoryBarriers = dpbBars;
-        vkCmdPipelineBarrier2(encCmd_, &dpbDep);
         dpbInitialized_ = true;
+    } else {
+        // Inter-frame DPB synchronization barrier (VIDEO_ENCODE_WRITE -> VIDEO_ENCODE_READ | WRITE)
+        VkMemoryBarrier2 dpbMemBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        dpbMemBar.srcStageMask = VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR;
+        dpbMemBar.srcAccessMask = VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR;
+        dpbMemBar.dstStageMask = VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR;
+        dpbMemBar.dstAccessMask = VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR;
+        VkDependencyInfo dpbDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dpbDep.memoryBarrierCount = 1;
+        dpbDep.pMemoryBarriers = &dpbMemBar;
+        vkCmdPipelineBarrier2(encCmd_, &dpbDep);
     }
 
     vkCmdResetQueryPool(encCmd_, encodeFeedbackPool_, 0, 1);
@@ -849,6 +950,7 @@ bool Av1Exporter::submitFrame(
     VkVideoPictureResourceInfoKHR dpbSetupRes{VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR};
     dpbSetupRes.codedOffset = {0, 0};
     dpbSetupRes.codedExtent = {cfg_.width, cfg_.height};
+    dpbSetupRes.baseArrayLayer = 0u; // dpbViews_[setupSlot] already selects layer when !separateDpbImages_
     dpbSetupRes.imageViewBinding = dpbViews_[setupSlot];
 
     StdVideoEncodeAV1ReferenceInfo stdSetupRef{};
@@ -866,6 +968,7 @@ bool Av1Exporter::submitFrame(
     VkVideoPictureResourceInfoKHR dpbRefRes{VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR};
     dpbRefRes.codedOffset = {0, 0};
     dpbRefRes.codedExtent = {cfg_.width, cfg_.height};
+    dpbRefRes.baseArrayLayer = 0u;
     dpbRefRes.imageViewBinding = dpbViews_[refSlot];
 
     StdVideoEncodeAV1ReferenceInfo stdRefInfo{};
@@ -878,10 +981,10 @@ bool Av1Exporter::submitFrame(
     av1RefDpb.pStdReferenceInfo = &stdRefInfo;
 
     VkVideoReferenceSlotInfoKHR beginSlots[2]{};
-    // Active reference slot first if inter-frame; reconstructed setup slot must have pPictureResource = nullptr in BeginCodingInfo
+    // Active reference slot first if inter-frame; reconstructed setup slot uses slotIndex = -1 in BeginCodingInfo
     uint32_t beginSlotCount = 0;
     VkVideoReferenceSlotInfoKHR setupSlotBegin = setupSlotInfo;
-    setupSlotBegin.slotIndex = -1; // reconstructed slot newly allocated per frame or inactive initially
+    setupSlotBegin.slotIndex = -1;
     if (!isKey && frameIndex_ > 0) {
         beginSlots[0] = {VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, &av1RefDpb, static_cast<int32_t>(refSlot), &dpbRefRes};
         beginSlots[1] = setupSlotBegin;
@@ -891,7 +994,16 @@ bool Av1Exporter::submitFrame(
         beginSlotCount = 1;
     }
 
-    VkVideoBeginCodingInfoKHR beginInfo{VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR};
+    VkVideoEncodeAV1RateControlInfoKHR av1Rc{VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR};
+    av1Rc.gopFrameCount = std::max(1u, cfg_.gopLength);
+    av1Rc.keyFramePeriod = std::max(1u, cfg_.gopLength);
+    av1Rc.temporalLayerCount = 1;
+
+    VkVideoEncodeRateControlInfoKHR rcInfo{VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR, &av1Rc};
+    rcInfo.rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR; // CQP master quality
+
+    // VUID-vkCmdBeginVideoCodingKHR-pBeginInfo-08253: frames >= 1 must chain the current active rate control state
+    VkVideoBeginCodingInfoKHR beginInfo{VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR, (frameIndex_ > 0) ? static_cast<const void*>(&rcInfo) : nullptr};
     beginInfo.videoSession = videoSession_;
     beginInfo.videoSessionParameters = videoParams_;
     beginInfo.referenceSlotCount = beginSlotCount;
@@ -899,14 +1011,6 @@ bool Av1Exporter::submitFrame(
     vkCmdBeginVideoCodingKHR(encCmd_, &beginInfo);
 
     if (frameIndex_ == 0) {
-        VkVideoEncodeAV1RateControlInfoKHR av1Rc{VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR};
-        av1Rc.gopFrameCount = std::max(1u, cfg_.gopLength);
-        av1Rc.keyFramePeriod = std::max(1u, cfg_.gopLength);
-        av1Rc.temporalLayerCount = 1;
-
-        VkVideoEncodeRateControlInfoKHR rcInfo{VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_INFO_KHR, &av1Rc};
-        rcInfo.rateControlMode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR; // CQP master quality
-
         VkVideoCodingControlInfoKHR ctrlInfo{VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR, &rcInfo};
         ctrlInfo.flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR | VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR;
         vkCmdControlVideoCodingKHR(encCmd_, &ctrlInfo);
@@ -930,22 +1034,20 @@ bool Av1Exporter::submitFrame(
 
     StdVideoEncodeAV1PictureInfo stdPic{};
     stdPic.flags.show_frame = 1;
-    stdPic.flags.showable_frame = 1;
+    stdPic.flags.showable_frame = 0; // AV1 §6.8.2: shown keyframes/frames are not delayed show_existing_frame targets
     stdPic.flags.reduced_tx_set = 1;
     stdPic.frame_type = isKey ? STD_VIDEO_AV1_FRAME_TYPE_KEY : STD_VIDEO_AV1_FRAME_TYPE_INTER;
     stdPic.frame_presentation_time = frameIndex_;
     stdPic.current_frame_id = frameIndex_;
     stdPic.order_hint = static_cast<uint8_t>(frameIndex_ & 0xFFu);
     stdPic.primary_ref_frame = isKey ? STD_VIDEO_AV1_PRIMARY_REF_NONE : 0u;
-    stdPic.refresh_frame_flags = 1u << setupSlot;
+    stdPic.refresh_frame_flags = isKey ? 0xFFu : (1u << setupSlot);
     stdPic.render_width_minus_1 = static_cast<uint16_t>(cfg_.width - 1u);
     stdPic.render_height_minus_1 = static_cast<uint16_t>(cfg_.height - 1u);
     stdPic.TxMode = STD_VIDEO_AV1_TX_MODE_SELECT;
+    const int8_t validRefIdx = static_cast<int8_t>((!isKey && frameIndex_ > 0) ? refSlot : setupSlot);
     for (int r = 0; r < STD_VIDEO_AV1_REFS_PER_FRAME; ++r) {
-        stdPic.ref_frame_idx[r] = -1;
-    }
-    if (!isKey && frameIndex_ > 0) {
-        stdPic.ref_frame_idx[0] = static_cast<int8_t>(refSlot);
+        stdPic.ref_frame_idx[r] = validRefIdx; // Always valid 3-bit slot index [0..7]
     }
     stdPic.ref_order_hint[refSlot] = stdRefInfo.OrderHint;
     stdPic.pTileInfo = &tileInfo;
@@ -1010,9 +1112,16 @@ bool Av1Exporter::submitFrame(
     eSi.waitSemaphoreInfoCount = 1; eSi.pWaitSemaphoreInfos = &eWait;
     eSi.commandBufferInfoCount = 1; eSi.pCommandBufferInfos = &eCbsi;
     VkResult er = vkQueueSubmit2(ctx.videoEncodeQueue, 1, &eSi, encDoneFence_);
-    VkResult wrF = vkWaitForFences(ctx.device, 1, &encDoneFence_, VK_TRUE, UINT64_MAX);
-    if (er != VK_SUCCESS || wrF != VK_SUCCESS) {
-        std::fprintf(stderr, "encQueue submit/wait failed frame=%u er=%d wr=%d\n", frameIndex_, int(er), int(wrF));
+    if (er != VK_SUCCESS) {
+        std::fprintf(stderr, "encQueue submit failed frame=%u er=%d\n", frameIndex_, int(er));
+        if (err) *err = "vkQueueSubmit2(videoEncodeQueue) failed";
+        vkDeviceWaitIdle(ctx.device);
+        return false;
+    }
+    VkResult wrF = vkWaitForFences(ctx.device, 1, &encDoneFence_, VK_TRUE, 10000000000ULL);
+    if (wrF != VK_SUCCESS) {
+        std::fprintf(stderr, "encQueue wait failed frame=%u wr=%d\n", frameIndex_, int(wrF));
+        if (err) *err = "vkWaitForFences(encDoneFence) failed or timed out";
         return false;
     }
 
@@ -1021,10 +1130,12 @@ bool Av1Exporter::submitFrame(
     VkResult qr = vkGetQueryPoolResults(
         ctx.device, encodeFeedbackPool_, 0, 1, sizeof(fb), fb, sizeof(fb),
         VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_WITH_STATUS_BIT_KHR);
-    if (qr != VK_SUCCESS || fb[1] <= 0 || fb[2] <= 0) {
+    if (qr != VK_SUCCESS || fb[0] < 0 || fb[1] <= 0 || fb[2] <= 0 ||
+        !bitstreamBuf_.allocInfo.pMappedData ||
+        (uint64_t(fb[0]) + uint64_t(fb[1])) > bitstreamBuf_.size) {
         std::fprintf(stderr, "AV1 feedback frame=%u isKey=%d qr=%d off=%d bytes=%d status=%d\n",
             frameIndex_, isKey ? 1 : 0, int(qr), fb[0], fb[1], fb[2]);
-        if (err) *err = "vkGetQueryPoolResults(VIDEO_ENCODE_FEEDBACK) failed or returned non-complete status";
+        if (err) *err = "vkGetQueryPoolResults(VIDEO_ENCODE_FEEDBACK) failed or returned invalid range";
         return false;
     }
 
@@ -1098,12 +1209,12 @@ bool Av1Exporter::close(const VkContext& ctx, std::string* err) {
     ctx.destroyBuffer(bitstreamBuf_);
     for (uint32_t i = 0; i < kDpbCount; ++i) {
         if (dpbViews_[i]) { vkDestroyImageView(ctx.device, dpbViews_[i], nullptr); dpbViews_[i] = VK_NULL_HANDLE; }
-        if (dpbImages_[i]) { vmaDestroyImage(ctx.allocator, dpbImages_[i], dpbAllocs_[i]); dpbImages_[i] = VK_NULL_HANDLE; }
+        if (dpbImages_[i]) { vmaDestroyImage(ctx.allocator, dpbImages_[i], dpbAllocs_[i]); dpbImages_[i] = VK_NULL_HANDLE; dpbAllocs_[i] = VK_NULL_HANDLE; }
     }
     if (videoSrcView_) { vkDestroyImageView(ctx.device, videoSrcView_, nullptr); videoSrcView_ = VK_NULL_HANDLE; }
-    if (videoSrcImage_) { vmaDestroyImage(ctx.allocator, videoSrcImage_, videoSrcAlloc_); videoSrcImage_ = VK_NULL_HANDLE; }
+    if (videoSrcImage_) { vmaDestroyImage(ctx.allocator, videoSrcImage_, videoSrcAlloc_); videoSrcImage_ = VK_NULL_HANDLE; videoSrcAlloc_ = VK_NULL_HANDLE; }
     if (qMapView_) { vkDestroyImageView(ctx.device, qMapView_, nullptr); qMapView_ = VK_NULL_HANDLE; }
-    if (qMapImage_) { vmaDestroyImage(ctx.allocator, qMapImage_, qMapAlloc_); qMapImage_ = VK_NULL_HANDLE; }
+    if (qMapImage_) { vmaDestroyImage(ctx.allocator, qMapImage_, qMapAlloc_); qMapImage_ = VK_NULL_HANDLE; qMapAlloc_ = VK_NULL_HANDLE; }
     ctx.destroyBuffer(qMapPackedBuf_);
     ctx.destroyImage(imgUV_);
     ctx.destroyImage(imgY_);
@@ -1122,6 +1233,12 @@ bool Av1Exporter::close(const VkContext& ctx, std::string* err) {
     if (p010PipeLayout_) { vkDestroyPipelineLayout(ctx.device, p010PipeLayout_, nullptr); p010PipeLayout_ = VK_NULL_HANDLE; }
     if (p010Dsl_) { vkDestroyDescriptorSetLayout(ctx.device, p010Dsl_, nullptr); p010Dsl_ = VK_NULL_HANDLE; }
     if (descPool_) { vkDestroyDescriptorPool(ctx.device, descPool_, nullptr); descPool_ = VK_NULL_HANDLE; }
+    p010Set_ = VK_NULL_HANDLE;
+    qMapSet_ = VK_NULL_HANDLE;
+    boundHdrView_ = VK_NULL_HANDLE;
+    useQMap_ = false;
+    dpbInitialized_ = false;
+    seqHdrObu_.clear();
 
     isOpen_ = false;
     return ok;

@@ -18,9 +18,14 @@ struct PostPush
 };
 [[vk::push_constant]] ConstantBuffer<PostPush> pc;
 
+float3 sanitizeColor(float3 c)
+{
+    return select(isfinite(c), max(c, float3(0.0f, 0.0f, 0.0f)), float3(0.0f, 0.0f, 0.0f));
+}
+
 float3 loadClamped(Texture2D<float4> tex, int x, int y, int w, int h)
 {
-    return tex.Load(int3(clamp(x, 0, w - 1), clamp(y, 0, h - 1), 0)).rgb;
+    return sanitizeColor(tex.Load(int3(clamp(x, 0, w - 1), clamp(y, 0, h - 1), 0)).rgb);
 }
 
 [shader("compute")]
@@ -79,8 +84,9 @@ void csPost(uint3 tid : SV_DispatchThreadID)
     {
         if (gParams.mode != 0u)
         {
-            // Fast Showcase bilinear 2x upsample (avoids extra full-res separable blur passes at 4K)
-            float2 fSrc = (float2(x, y) + 0.5f) * 0.5f - 0.5f;
+            // Fast Showcase bilinear upsample using exact src/dst ratio to prevent non-mod-4 drift
+            float2 scale = float2(float(sw) / float(max(1u, pc.dstW)), float(sh) / float(max(1u, pc.dstH)));
+            float2 fSrc = (float2(x, y) + 0.5f) * scale - 0.5f;
             int x0 = int(floor(fSrc.x));
             int y0 = int(floor(fSrc.y));
             float tx = fSrc.x - float(x0);
@@ -101,20 +107,25 @@ void csPost(uint3 tid : SV_DispatchThreadID)
     else if (pc.op == 5u)
     {
         // Accumulate: dst = param1 * aux + param0 * src
-        float3 auxVal = (pc.param1 != 0.0f) ? gAuxImg.Load(int3(ix, iy, 0)).rgb : float3(0, 0, 0);
-        float3 c = pc.param1 * auxVal + pc.param0 * gSrcImg.Load(int3(ix, iy, 0)).rgb;
+        float3 auxVal = (pc.param1 != 0.0f) ? sanitizeColor(gAuxImg.Load(int3(ix, iy, 0)).rgb) : float3(0, 0, 0);
+        float3 c = pc.param1 * auxVal + pc.param0 * sanitizeColor(gSrcImg.Load(int3(ix, iy, 0)).rgb);
         gDstImg[uint2(x, y)] = float4(c, 1.0f);
     }
     else if (pc.op == 6u)
     {
         // Final tone + vignette + shoulder(0.75) + exposure + optional gamma 2.2 encoding
-        float3 orig = gAuxImg.Load(int3(ix, iy, 0)).rgb;
+        float3 orig = sanitizeColor(gAuxImg.Load(int3(ix, iy, 0)).rgb);
         bool useFlare = (pc.param0 > 0.5f);
+        float wipe = gParams.boxEnvMax.w;
+        float pxFrac = (float(x) + 0.5f) / float(max(1u, pc.dstW));
+        bool splitActive = (gParams.mode != 0u && wipe > 0.002f && wipe < 0.998f);
+        bool applyFlareHere = useFlare && (!splitActive || pxFrac >= wipe);
+
         float3 c = orig * gParams.exposureScale;
 
-        if (useFlare)
+        if (applyFlareHere)
         {
-            float3 blurred = gSrcImg.Load(int3(ix, iy, 0)).rgb;
+            float3 blurred = sanitizeColor(gSrcImg.Load(int3(ix, iy, 0)).rgb);
             c = (blurred + (1.0f - gParams.pflareHaFrac) * orig) * gParams.exposureScale;
 
             // Normalized vignette scaling by half-diagonal R_diag (matching R_diag=400 at 640x480 -> r0=0.375*R_diag, r1=1.0*R_diag)
@@ -123,31 +134,36 @@ void csPost(uint3 tid : SV_DispatchThreadID)
             float rDiag = sqrt(cx * cx + cy * cy);
             float r0 = (gParams.pflareVigR0 / 400.0f) * rDiag;
             float r1 = (gParams.pflareVigR1 / 400.0f) * rDiag;
-            float radius = sqrt((float(x) - cx) * (float(x) - cx) + (float(y) - cy) * (float(y) - cy));
-            if (radius > r0)
+            if (r1 > r0 + 1e-4f)
             {
-                if (radius < r1)
+                float dx = (float(x) + 0.5f) - cx;
+                float dy = (float(y) + 0.5f) - cy;
+                float radius = sqrt(dx * dx + dy * dy);
+                if (radius > r0)
                 {
-                    float t = 1.0f - (radius - r0) / max(1e-5f, r1 - r0);
-                    float a = clamp(t * 2.0f - 1.0f, -1.0f, 1.0f);
-                    float reduce = (0.25f * kPi + 0.5f * asin(a) + 0.5f * a * sqrt(max(0.0f, 1.0f - a * a))) / (0.5f * kPi);
-                    c *= reduce;
-                }
-                else
-                {
-                    c = float3(0, 0, 0);
+                    if (radius < r1)
+                    {
+                        float t = 1.0f - (radius - r0) / (r1 - r0);
+                        float a = clamp(t * 2.0f - 1.0f, -1.0f, 1.0f);
+                        float reduce = (0.25f * kPi + 0.5f * asin(a) + 0.5f * a * sqrt(max(0.0f, 1.0f - a * a))) / (0.5f * kPi);
+                        c *= reduce;
+                    }
+                    else
+                    {
+                        c = float3(0, 0, 0);
+                    }
                 }
             }
+        }
 
-            // Exact Radiance pflare shoulder(s = 0.75) for SDR Reference Parity; preserved extended HDR range when preserveHdrExtended/scRGB active (showcaseFlags bit 3)
-            bool hdrExtended = ((gParams.showcaseFlags & 8u) != 0u);
-            if (!hdrExtended && gParams.pflareShoulder > 0.0f && gParams.pflareShoulder < 1.0f)
-            {
-                float s = gParams.pflareShoulder;
-                float k = 2.0f * (1.0f - s) / kPi;
-                float invK = kPi / (2.0f * (1.0f - s));
-                c = select(c > s, s + k * atan(invK * (c - s)), c);
-            }
+        // Exact Radiance pflare shoulder(s = 0.75) for SDR Reference Parity; preserved extended HDR range when preserveHdrExtended/scRGB active (showcaseFlags bit 3)
+        bool hdrExtended = ((gParams.showcaseFlags & 8u) != 0u);
+        if (useFlare && !hdrExtended && gParams.pflareShoulder > 0.0f && gParams.pflareShoulder < 1.0f)
+        {
+            float s = gParams.pflareShoulder;
+            float k = 2.0f * (1.0f - s) / kPi;
+            float invK = kPi / (2.0f * (1.0f - s));
+            c = select(c > s, s + k * atan(invK * (c - s)), c);
         }
 
         // Apply optional display gamma (2.2 in Reference sRGB PNG dump / SDR swapchain, 1.0 for linear scRGB)
@@ -157,20 +173,12 @@ void csPost(uint3 tid : SV_DispatchThreadID)
             c = pow(clamp(c, float3(0, 0, 0), float3(1, 1, 1)), float3(invG, invG, invG));
         }
 
-        // Optional live split-wipe indicator if splitWipeX > 0.002 and < 0.998 in Showcase
-        if (gParams.mode != 0u)
+        // Optional live split-wipe divider (left = raw un-flared, right = flared + vignetted)
+        if (splitActive && abs(pxFrac - wipe) < (1.5f / float(max(1u, pc.dstW))))
         {
-            float wipe = gParams.boxEnvMax.w;
-            if (wipe > 0.002f && wipe < 0.998f)
-            {
-                float pxFrac = (float(x) + 0.5f) / float(pc.dstW);
-                if (abs(pxFrac - wipe) < (1.5f / float(pc.dstW)))
-                {
-                    c = float3(0.15f, 0.95f, 1.0f);
-                }
-            }
+            c = float3(0.15f, 0.95f, 1.0f);
         }
 
-        gDstImg[uint2(x, y)] = float4(max(c, float3(0, 0, 0)), 1.0f);
+        gDstImg[uint2(x, y)] = float4(sanitizeColor(c), 1.0f);
     }
 }

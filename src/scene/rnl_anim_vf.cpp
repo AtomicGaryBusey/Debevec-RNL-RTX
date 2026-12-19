@@ -57,13 +57,15 @@ bool finalizeRadianceView(RnlView& view, const RnlOptrad& optrad, std::string* e
 
     // Radiance normaspect(): va = H / W = vn2 / hn2 for VT_PER
     const double va = vn2 / hn2;
-    int xr = optrad.xRes;
-    int yr = optrad.yRes;
-    const double ap = optrad.pixelAspect;
+    int xr = std::max(1, optrad.xRes);
+    int yr = std::max(1, optrad.yRes);
+    const double ap = (std::isfinite(optrad.pixelAspect) && optrad.pixelAspect > kFtiny)
+        ? optrad.pixelAspect
+        : 1.0;
     if (va * xr > ap * yr) {
-        xr = static_cast<int>(yr / va * ap + 0.5);
+        xr = std::max(1, static_cast<int>(yr / va * ap + 0.5));
     } else {
-        yr = static_cast<int>(xr * va / ap + 0.5);
+        yr = std::max(1, static_cast<int>(xr * va / ap + 0.5));
     }
     view.refWidth = xr;
     view.refHeight = yr;

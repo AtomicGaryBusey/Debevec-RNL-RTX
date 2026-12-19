@@ -72,7 +72,7 @@ struct XformMatrix {
         r.m[0][0] = s;
         r.m[1][1] = s;
         r.m[2][2] = s;
-        r.scaleFactor = s;
+        r.scaleFactor = std::abs(s);
         return r;
     }
 

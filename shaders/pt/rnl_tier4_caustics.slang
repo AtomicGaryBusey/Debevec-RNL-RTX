@@ -117,7 +117,9 @@ CausticHit traceCausticHit4(float3 origin, float3 dir, float tMin, float tMax)
         uint realIdx = primIdx;
         if (instId == 1u) realIdx = gStaticSphereMap[primIdx];
         else if (instId == 4u) realIdx = gHeroSphereMap[primIdx];
-        float3 ctr = getTier4SphereWorldCenter(realIdx);
+        float3 ctr = (instId == 4u)
+            ? xformHeroPos4(gSpheres[realIdx].center, gTier4.heroT.z, gTier4.heroT.w)
+            : gSpheres[realIdx].center;
         info.geomNormal = normalize(info.worldPos - ctr);
         info.materialId = gSpheres[realIdx].materialId;
         info.sphereIdx = int(realIdx);
@@ -155,11 +157,16 @@ float3 sampleProbeDirection4(inout uint seed, out float pdf)
     float2 uv = float2((float(px) + jit.x) / float(pw), (float(py) + jit.y) / float(ph));
     bool ok;
     float3 dLocal = probeUvTopDownToDir(uv, ok);
+    if (!ok)
+    {
+        float2 centerUv = float2((float(px) + 0.5f) / float(pw), (float(py) + 0.5f) / float(ph));
+        dLocal = probeUvTopDownToDir(centerUv, ok);
+    }
     pdf = max(1e-7f, gProbeAlias[chosen].pdf);
     return rotY4(dLocal, gTier4.optics.w);
 }
 
-void splatCausticAtomicFloat(float3 worldPos, float3 rgbEnergy, uint mapSize)
+void splatCausticAtomicFloat(float3 worldPos, float3 xyzEnergy, uint mapSize)
 {
     float2 uv = (worldPos.xz + 4.0f) / 8.0f;
     if (uv.x <= 0.002f || uv.x >= 0.998f || uv.y <= 0.002f || uv.y >= 0.998f) return;
@@ -181,7 +188,7 @@ void splatCausticAtomicFloat(float3 worldPos, float3 rgbEnergy, uint mapSize)
     {
         int2 px = basePx + offs[i];
         if (px.x < 0 || px.y < 0 || px.x >= int(mapSize) || px.y >= int(mapSize)) continue;
-        float3 contrib = clamp(rgbEnergy * w[i], float3(0.0f, 0.0f, 0.0f), float3(64.0f, 64.0f, 64.0f));
+        float3 contrib = clamp(xyzEnergy * w[i], float3(0.0f, 0.0f, 0.0f), float3(128.0f, 128.0f, 128.0f));
         uint baseIdx = (uint(px.y) * mapSize + uint(px.x)) * 3u;
         float prevDummy = 0.0f;
         if (contrib.r > 1e-6f) InterlockedAdd(gCausticAtomicF32[baseIdx + 0u], contrib.r, prevDummy);
@@ -252,7 +259,8 @@ void rgTier4Caustics()
     float diskArea = kPi * (targetSph.radius * 1.03f) * (targetSph.radius * 1.03f);
     float photonsPerCrystal = float(photonW * photonH) / float(dielecCount);
     float texelArea = (8.0f / float(mapSize)) * (8.0f / float(mapSize));
-    float photonFlux = envMono * (diskArea / (max(1e-7f, pdfL) * photonsPerCrystal * texelArea)) * causticBoost;
+    // Apply causticIntensity strictly at shading read time so intensity is linear (never squared).
+    float photonFlux = envMono * (diskArea / (max(1e-7f, pdfL) * photonsPerCrystal * texelArea));
     photonFlux *= exp(-fogDensity * 2.5f);
 
     int insideMat = -1;
@@ -296,11 +304,12 @@ void rgTier4Caustics()
         }
 
         if (!hit.hit || hit.isBoxEnv) break;
+        if (bounce == 0u && hit.sphereIdx != int(chosenDielec)) break;
 
         GpuMaterial mat = gMaterials[hit.materialId];
         if (mat.type == MAT_DIELECTRIC)
         {
-            bool entering = (insideSph != hit.sphereIdx) && (dot(curRd, hit.geomNormal) < 0.0f);
+            bool entering = (hit.sphereIdx >= 0) ? (insideSph != hit.sphereIdx) : (dot(curRd, hit.geomNormal) < 0.0f);
             float3 n = entering ? hit.geomNormal : -hit.geomNormal;
             float cos1 = clamp(abs(dot(curRd, n)), 0.0f, 1.0f);
             float dispIor = dispersionIor(mat.specularity, lambdaNm, dispersionStrength);
@@ -334,10 +343,12 @@ void rgTier4Caustics()
             continue;
         }
 
-        if (didRefract && abs(hit.worldPos.x) < 4.0f && abs(hit.worldPos.z) < 4.0f && hit.worldPos.y > -0.15f)
+        if (didRefract && mat.texture == TEX_MARBLE && hit.geomNormal.y > 0.7f &&
+            hit.worldPos.y > -0.10f && hit.worldPos.y < 0.15f &&
+            abs(hit.worldPos.x) < 4.0f && abs(hit.worldPos.z) < 4.0f)
         {
-            float3 rgb = wavelengthToLinearRec709Weight(lambdaNm) * photonFlux;
-            splatCausticAtomicFloat(hit.worldPos, rgb, mapSize);
+            float3 xyz = wavelengthToCieXyzWeight(lambdaNm) * photonFlux;
+            splatCausticAtomicFloat(hit.worldPos, xyz, mapSize);
         }
         break;
     }

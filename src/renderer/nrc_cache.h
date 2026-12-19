@@ -37,7 +37,7 @@ public:
     void prepareFrame(VkCommandBuffer cmd);
 
     // Runs csNrcTrain + csNrcAdam + vkCmdConvertCooperativeVectorMatrixNV (TrainingOptimal -> InferencingOptimal)
-    void trainAndSyncInferWeights(const VkContext& ctx, VkCommandBuffer cmd, float learningRate = 0.002f);
+    void trainAndSyncInferWeights(const VkContext& ctx, VkCommandBuffer cmd, float learningRate = 0.002f, uint32_t frameSlot = 0u);
 
     // Reads latest loss/sample telemetry cleanly from host-mapped staging copy when requested
     NrcStats queryStats(const VkContext& ctx);
@@ -98,7 +98,10 @@ private:
     AllocatedBuffer weightsInferFp8Buf_;
     AllocatedBuffer samplesBuf_;
     AllocatedBuffer countersBuf_;
+    AllocatedBuffer stepStateBuf_;
     AllocatedBuffer statsReadbackBuf_;
+    AllocatedBuffer stepReadbackBuf_[2];
+    bool slotHasTrained_[2] = {false, false};
 
     VkDescriptorSetLayout dslTrain_ = VK_NULL_HANDLE;
     VkPipelineLayout plTrain_ = VK_NULL_HANDLE;

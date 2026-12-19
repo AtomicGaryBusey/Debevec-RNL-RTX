@@ -89,9 +89,14 @@ bool buildRtPipeline3AndSbt(
         VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, false, baseAlign);
+    if (!outSbtBuf.buffer || !outSbtBuf.allocInfo.pMappedData) {
+        if (err) *err = "Failed allocating SBT buffer for " + spvPath;
+        return false;
+    }
     uint8_t* dst = static_cast<uint8_t*>(outSbtBuf.allocInfo.pMappedData);
     std::memset(dst, 0, 3u * groupStrideAligned);
     for (uint32_t i = 0; i < 3; ++i) std::memcpy(dst + i * groupStrideAligned, h.data() + i * handleSize, handleSize);
+    vmaFlushAllocation(ctx.allocator, outSbtBuf.allocation, 0, 3u * groupStrideAligned);
     outRg = {outSbtBuf.deviceAddress + 0u * groupStrideAligned, handleStride, handleStride};
     outMs = {outSbtBuf.deviceAddress + 1u * groupStrideAligned, handleStride, handleStride};
     outHit = {outSbtBuf.deviceAddress + 2u * groupStrideAligned, handleStride, handleStride};
@@ -195,13 +200,19 @@ bool RnlRenderer::init(
     cachedAccel_ = &accel;
     dlss_.init(ctx);
 
+    auto failInit = [&](const char* msg) {
+        if (err && msg) *err = msg;
+        shutdown(ctx);
+        return false;
+    };
+
     VkPhysicalDeviceProperties pdp{};
     vkGetPhysicalDeviceProperties(ctx.physicalDevice, &pdp);
     timestampPeriodNs_ = pdp.limits.timestampPeriod;
     if (timestampPeriodNs_ > 0.0f) {
         VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qpci.queryCount = 4;
+        qpci.queryCount = 8; // 2 frame slots x 4 timestamps
         if (vkCreateQueryPool(ctx.device, &qpci, nullptr, &queryPool_) == VK_SUCCESS) {
             queryPoolValid_ = true;
         }
@@ -210,6 +221,10 @@ bool RnlRenderer::init(
     paramsBuf_ = ctx.createBuffer(
         sizeof(GpuFrameParams),
         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    dummySsbo_ = ctx.createBuffer(
+        64u,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
     tier4ExtraBuf_ = ctx.createBuffer(
         sizeof(Tier4ExtraParamsCpu),
@@ -227,14 +242,19 @@ bool RnlRenderer::init(
         sizeof(VkTraceRaysIndirectCommand2KHR),
         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
-    tier4CounterReadbackBuf_ = ctx.createBuffer(
-        16u,
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-        VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, true);
+    for (int i = 0; i < 2; ++i) {
+        tier4CounterReadbackBuf_[i] = ctx.createBuffer(
+            16u,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, true);
+        if (tier4CounterReadbackBuf_[i].allocInfo.pMappedData) {
+            std::memset(tier4CounterReadbackBuf_[i].allocInfo.pMappedData, 0, 16u);
+        }
+    }
 
-    if (!spectralLut_.upload(ctx, shaderDir + "/../spectral_lut_64.bin", err)) return false;
-    if (!nrc_.init(ctx, shaderDir, err)) return false;
+    if (!spectralLut_.upload(ctx, shaderDir + "/../spectral_lut_64.bin", err)) return failInit(nullptr);
+    if (!nrc_.init(ctx, shaderDir, err)) return failInit(nullptr);
 
     constexpr uint32_t kCausticMapSize = 512u;
     causticAtomicBuf_ = ctx.createBuffer(
@@ -245,13 +265,14 @@ bool RnlRenderer::init(
         kCausticMapSize, kCausticMapSize, VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+        vkCmdFillBuffer(cmd, dummySsbo_.buffer, 0, 64u, 0);
         vkCmdFillBuffer(cmd, causticAtomicBuf_.buffer, 0, VkDeviceSize(kCausticMapSize) * kCausticMapSize * 3u * sizeof(uint32_t), 0);
         VkContext::cmdTransitionGeneral(cmd, imgCausticMap_.image, VK_IMAGE_LAYOUT_UNDEFINED,
             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     });
 
-    if (!createPipelines(ctx, shaderDir, err)) return false;
+    if (!createPipelines(ctx, shaderDir, err)) return failInit(nullptr);
 
     VkDescriptorPoolSize poolSizes[] = {
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 24},
@@ -259,15 +280,14 @@ bool RnlRenderer::init(
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256},
         {VK_DESCRIPTOR_TYPE_SAMPLER, 64},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 288},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = 128;
     dpci.poolSizeCount = static_cast<uint32_t>(std::size(poolSizes));
     dpci.pPoolSizes = poolSizes;
     if (vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &descPool_) != VK_SUCCESS) {
-        if (err) *err = "vkCreateDescriptorPool failed";
-        return false;
+        return failInit("vkCreateDescriptorPool failed");
     }
 
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -284,16 +304,23 @@ bool RnlRenderer::init(
     vkAllocateDescriptorSets(ctx.device, &sdsai, shwSets_);
 
     VkDescriptorSetAllocateInfo cdsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    cdsai.descriptorPool = descPool_; cdsai.descriptorSetCount = 1; cdsai.pSetLayouts = &causticRtDsl_;
-    vkAllocateDescriptorSets(ctx.device, &cdsai, &causticRtSet_);
+    cdsai.descriptorPool = descPool_; cdsai.descriptorSetCount = 1;
+    if (causticRtDsl_) {
+        cdsai.pSetLayouts = &causticRtDsl_;
+        vkAllocateDescriptorSets(ctx.device, &cdsai, &causticRtSet_);
+    }
+    if (causticResolveDsl_) {
+        cdsai.pSetLayouts = &causticResolveDsl_;
+        vkAllocateDescriptorSets(ctx.device, &cdsai, &causticResolveSet_);
+    }
 
-    cdsai.pSetLayouts = &causticResolveDsl_;
-    vkAllocateDescriptorSets(ctx.device, &cdsai, &causticResolveSet_);
-
-    VkDescriptorSetLayout t3Layouts[2] = {tier3Dsl_, tier3Dsl_};
     VkDescriptorSetAllocateInfo t3dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    t3dsai.descriptorPool = descPool_; t3dsai.descriptorSetCount = 2; t3dsai.pSetLayouts = t3Layouts;
-    vkAllocateDescriptorSets(ctx.device, &t3dsai, tier3Sets_);
+    t3dsai.descriptorPool = descPool_; t3dsai.descriptorSetCount = 2;
+    if (tier3Dsl_) {
+        VkDescriptorSetLayout t3Layouts[2] = {tier3Dsl_, tier3Dsl_};
+        t3dsai.pSetLayouts = t3Layouts;
+        vkAllocateDescriptorSets(ctx.device, &t3dsai, tier3Sets_);
+    }
 
     if (tier4CausticRtDsl_) {
         cdsai.pSetLayouts = &tier4CausticRtDsl_;
@@ -326,12 +353,11 @@ bool RnlRenderer::init(
     vkAllocateDescriptorSets(ctx.device, &pdsai, postSets_.data());
 
     if (!resizeTargets(ctx, initialWidth, initialHeight)) {
-        if (err) *err = "resizeTargets failed";
-        return false;
+        return failInit("resizeTargets failed");
     }
     updateRtDescriptors(ctx, assets, accel);
-    updateTier3Descriptors(ctx, assets, accel);
-    updateTier4Descriptors(ctx, assets, accel);
+    updateTier3Descriptors(ctx, assets, accel, accel.hasClas);
+    updateTier4Descriptors(ctx, assets, accel, accel.hasTier4Motion, accel.hasClas);
     updatePostDescriptors(ctx);
     return true;
 }
@@ -347,7 +373,8 @@ void RnlRenderer::shutdown(const VkContext& ctx) {
     ctx.destroyBuffer(causticAtomicBuf_);
     ctx.destroyBuffer(causticSbtBuf_);
     ctx.destroyBuffer(tier3SbtBuf_);
-    ctx.destroyBuffer(tier4CounterReadbackBuf_);
+    ctx.destroyBuffer(tier4CounterReadbackBuf_[0]);
+    ctx.destroyBuffer(tier4CounterReadbackBuf_[1]);
     ctx.destroyBuffer(tier4IndirectCmdBuf_);
     ctx.destroyBuffer(tier4ActiveCounterBuf_);
     ctx.destroyBuffer(tier4ActivePixelsBuf_);
@@ -368,12 +395,15 @@ void RnlRenderer::shutdown(const VkContext& ctx) {
     ctx.destroyImage(imgQuarterAcc_);
     ctx.destroyImage(imgQuarterAcc2_);
 
+    ctx.destroyBuffer(dummySsbo_);
     ctx.destroyBuffer(paramsBuf_);
     ctx.destroyBuffer(sbtBuf_);
     ctx.destroyBuffer(shwSbtBuf_);
 
     if (queryPool_) { vkDestroyQueryPool(ctx.device, queryPool_, nullptr); queryPool_ = VK_NULL_HANDLE; }
     queryPoolValid_ = false;
+    slotHasTimedFrame_[0] = slotHasTimedFrame_[1] = false;
+    slotRanAdaptive_[0] = slotRanAdaptive_[1] = false;
 
     if (tier4AdaptivePipe_) { vkDestroyPipeline(ctx.device, tier4AdaptivePipe_, nullptr); tier4AdaptivePipe_ = VK_NULL_HANDLE; }
     if (tier4AdaptivePipeLayout_) { vkDestroyPipelineLayout(ctx.device, tier4AdaptivePipeLayout_, nullptr); tier4AdaptivePipeLayout_ = VK_NULL_HANDLE; }
@@ -503,16 +533,18 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
         false,
         baseAlign);
     uint8_t* sbtDst = static_cast<uint8_t*>(sbtBuf_.allocInfo.pMappedData);
+    if (!sbtDst) { if (err) *err = "Failed mapping Tier 1 SBT"; return false; }
     std::memset(sbtDst, 0, 3u * groupStrideAligned);
     for (uint32_t i = 0; i < 3; ++i) {
         std::memcpy(sbtDst + i * groupStrideAligned, handles.data() + i * handleSize, handleSize);
     }
+    vmaFlushAllocation(ctx.allocator, sbtBuf_.allocation, 0, 3u * groupStrideAligned);
 
     sbtRaygen_ = {sbtBuf_.deviceAddress + 0u * groupStrideAligned, handleStride, handleStride};
     sbtMiss_ = {sbtBuf_.deviceAddress + 1u * groupStrideAligned, handleStride, handleStride};
     sbtHit_ = {sbtBuf_.deviceAddress + 2u * groupStrideAligned, handleStride, handleStride};
 
-    // Tier 2 Showcase Ray Tracing Pipeline + SBT (25 bindings)
+    // Tier 2 Showcase Ray Tracing Pipeline + SBT (26 bindings: 0..25 incl. gNdcDepth)
     VkDescriptorSetLayoutBinding shwBindings[] = {
         {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
         {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
@@ -539,6 +571,7 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
         {22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
         {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
         {24, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
+        {25, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo shwDslCi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     shwDslCi.bindingCount = static_cast<uint32_t>(std::size(shwBindings));
@@ -591,10 +624,12 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
         false,
         baseAlign);
     uint8_t* shwDst = static_cast<uint8_t*>(shwSbtBuf_.allocInfo.pMappedData);
+    if (!shwDst) { if (err) *err = "Failed mapping Tier 2 SBT"; return false; }
     std::memset(shwDst, 0, 3u * groupStrideAligned);
     for (uint32_t i = 0; i < 3; ++i) {
         std::memcpy(shwDst + i * groupStrideAligned, shwHandles.data() + i * handleSize, handleSize);
     }
+    vmaFlushAllocation(ctx.allocator, shwSbtBuf_.allocation, 0, 3u * groupStrideAligned);
     shwSbtRaygen_ = {shwSbtBuf_.deviceAddress + 0u * groupStrideAligned, handleStride, handleStride};
     shwSbtMiss_ = {shwSbtBuf_.deviceAddress + 1u * groupStrideAligned, handleStride, handleStride};
     shwSbtHit_ = {shwSbtBuf_.deviceAddress + 2u * groupStrideAligned, handleStride, handleStride};
@@ -646,7 +681,7 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
     t3Flags2.pNext = ctx.caps.hasClas ? &clasPipeFeat : nullptr;
     t3Flags2.flags = VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV;
 
-    {
+    if (ctx.caps.hasClas) {
         VkShaderStageFlags hitRg = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
         VkDescriptorSetLayoutBinding cBindings[] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
@@ -676,43 +711,12 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
         plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &cpcr;
         vkCreatePipelineLayout(ctx.device, &plci, nullptr, &causticRtPipeLayout_);
 
-        auto cWords = loadSpvFile(shaderDir + "/rnl_caustics.spv");
-        if (cWords.empty()) {
-            if (err) *err = "Missing compiled SPIR-V: " + shaderDir + "/rnl_caustics.spv";
+        if (!buildRtPipeline3AndSbt(ctx, shaderDir + "/rnl_caustics.spv",
+                "rgCaustics", "msCaustic", "chCausticMain",
+                &t3Flags2, causticRtPipeLayout_, handleSize, baseAlign, handleStride, groupStrideAligned,
+                causticRtPipe_, causticSbtBuf_, causticSbtRaygen_, causticSbtMiss_, causticSbtHit_, err)) {
             return false;
         }
-        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smci.codeSize = cWords.size() * 4; smci.pCode = cWords.data();
-        VkShaderModule sm = VK_NULL_HANDLE;
-        vkCreateShaderModule(ctx.device, &smci, nullptr, &sm);
-        VkPipelineShaderStageCreateInfo stg[3] = {
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_RAYGEN_BIT_KHR, sm, "rgCaustics", nullptr},
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_MISS_BIT_KHR, sm, "msCaustic", nullptr},
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, sm, "chCausticMain", nullptr},
-        };
-        VkRayTracingPipelineCreateInfoKHR pci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, &t3Flags2};
-        pci.stageCount = 3; pci.pStages = stg; pci.groupCount = 3; pci.pGroups = groups;
-        pci.maxPipelineRayRecursionDepth = 2; pci.layout = causticRtPipeLayout_;
-        if (vkCreateRayTracingPipelinesKHR(ctx.device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &pci, nullptr, &causticRtPipe_) != VK_SUCCESS) {
-            vkDestroyShaderModule(ctx.device, sm, nullptr);
-            if (err) *err = "vkCreateRayTracingPipelinesKHR (Caustics) failed";
-            return false;
-        }
-        vkDestroyShaderModule(ctx.device, sm, nullptr);
-
-        std::vector<uint8_t> ch(3u * handleSize);
-        vkGetRayTracingShaderGroupHandlesKHR(ctx.device, causticRtPipe_, 0, 3, ch.size(), ch.data());
-        causticSbtBuf_ = ctx.createBuffer(
-            3u * groupStrideAligned,
-            VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, false, baseAlign);
-        uint8_t* dst = static_cast<uint8_t*>(causticSbtBuf_.allocInfo.pMappedData);
-        std::memset(dst, 0, 3u * groupStrideAligned);
-        for (uint32_t i = 0; i < 3; ++i) std::memcpy(dst + i * groupStrideAligned, ch.data() + i * handleSize, handleSize);
-        causticSbtRaygen_ = {causticSbtBuf_.deviceAddress + 0u * groupStrideAligned, handleStride, handleStride};
-        causticSbtMiss_ = {causticSbtBuf_.deviceAddress + 1u * groupStrideAligned, handleStride, handleStride};
-        causticSbtHit_ = {causticSbtBuf_.deviceAddress + 2u * groupStrideAligned, handleStride, handleStride};
     }
 
     // Caustics Temporal Resolve Compute Pipeline
@@ -751,8 +755,8 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
         }
     }
 
-    // Tier 3 Neural + Spectral + CLAS RT Pipeline (33 bindings)
-    {
+    // Tier 3 Neural + Spectral + CLAS RT Pipeline (34 bindings: 0..33 incl. gNdcDepth)
+    if (ctx.caps.hasClas && ctx.caps.hasCoopVec) {
         VkShaderStageFlags hitRg = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
         VkDescriptorSetLayoutBinding t3b[] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
@@ -788,6 +792,7 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
             {30, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
             {31, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
             {32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
+            {33, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
         };
         VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dci.bindingCount = static_cast<uint32_t>(std::size(t3b));
@@ -800,47 +805,16 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
         plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &t3pcr;
         vkCreatePipelineLayout(ctx.device, &plci, nullptr, &tier3PipeLayout_);
 
-        auto t3Words = loadSpvFile(shaderDir + "/rnl_tier3_neural.spv");
-        if (t3Words.empty()) {
-            if (err) *err = "Missing compiled SPIR-V: " + shaderDir + "/rnl_tier3_neural.spv";
+        if (!buildRtPipeline3AndSbt(ctx, shaderDir + "/rnl_tier3_neural.spv",
+                "rgTier3Neural", "msTier3Main", "chTier3Main",
+                &t3Flags2, tier3PipeLayout_, handleSize, baseAlign, handleStride, groupStrideAligned,
+                tier3Pipe_, tier3SbtBuf_, tier3SbtRaygen_, tier3SbtMiss_, tier3SbtHit_, err)) {
             return false;
         }
-        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smci.codeSize = t3Words.size() * 4; smci.pCode = t3Words.data();
-        VkShaderModule sm = VK_NULL_HANDLE;
-        vkCreateShaderModule(ctx.device, &smci, nullptr, &sm);
-        VkPipelineShaderStageCreateInfo stg[3] = {
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_RAYGEN_BIT_KHR, sm, "rgTier3Neural", nullptr},
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_MISS_BIT_KHR, sm, "msTier3Main", nullptr},
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, sm, "chTier3Main", nullptr},
-        };
-        VkRayTracingPipelineCreateInfoKHR pci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, &t3Flags2};
-        pci.stageCount = 3; pci.pStages = stg; pci.groupCount = 3; pci.pGroups = groups;
-        pci.maxPipelineRayRecursionDepth = 2; pci.layout = tier3PipeLayout_;
-        if (vkCreateRayTracingPipelinesKHR(ctx.device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &pci, nullptr, &tier3Pipe_) != VK_SUCCESS) {
-            vkDestroyShaderModule(ctx.device, sm, nullptr);
-            if (err) *err = "vkCreateRayTracingPipelinesKHR (Tier3) failed";
-            return false;
-        }
-        vkDestroyShaderModule(ctx.device, sm, nullptr);
-
-        std::vector<uint8_t> t3h(3u * handleSize);
-        vkGetRayTracingShaderGroupHandlesKHR(ctx.device, tier3Pipe_, 0, 3, t3h.size(), t3h.data());
-        tier3SbtBuf_ = ctx.createBuffer(
-            3u * groupStrideAligned,
-            VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-            VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, false, baseAlign);
-        uint8_t* dst = static_cast<uint8_t*>(tier3SbtBuf_.allocInfo.pMappedData);
-        std::memset(dst, 0, 3u * groupStrideAligned);
-        for (uint32_t i = 0; i < 3; ++i) std::memcpy(dst + i * groupStrideAligned, t3h.data() + i * handleSize, handleSize);
-        tier3SbtRaygen_ = {tier3SbtBuf_.deviceAddress + 0u * groupStrideAligned, handleStride, handleStride};
-        tier3SbtMiss_ = {tier3SbtBuf_.deviceAddress + 1u * groupStrideAligned, handleStride, handleStride};
-        tier3SbtHit_ = {tier3SbtBuf_.deviceAddress + 2u * groupStrideAligned, handleStride, handleStride};
     }
 
     // Tier 4 Float-Atomic Caustics + Ultra + Adaptive Ray Compaction Pipelines
-    if (ctx.caps.hasShaderAtomicFloat) {
+    if (ctx.caps.hasShaderAtomicFloat && ctx.caps.hasClas) {
         VkShaderStageFlags hitRg = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
         VkDescriptorSetLayoutBinding b[] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
@@ -911,7 +885,7 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
         }
     }
 
-    if (ctx.caps.hasClas && ctx.caps.hasMotionBlur) {
+    if (ctx.caps.hasClas && ctx.caps.hasMotionBlur && ctx.caps.hasCoopVec) {
         VkPipelineCreateFlags2CreateInfo t4Flags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
         t4Flags2.pNext = &clasPipeFeat;
         t4Flags2.flags = VK_PIPELINE_CREATE_2_RAY_TRACING_ALLOW_SPHERES_AND_LINEAR_SWEPT_SPHERES_BIT_NV
@@ -1023,7 +997,7 @@ bool RnlRenderer::createPipelines(const VkContext& ctx, const std::string& shade
         }
 
         // Tier 4 Indirect Refinement RT Pipeline (26 bindings: 0..25)
-        {
+        if (ctx.caps.hasTraceRaysIndirect2) {
             VkShaderStageFlags hitRg = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
             VkDescriptorSetLayoutBinding ab[] = {
                 {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
@@ -1124,6 +1098,7 @@ bool RnlRenderer::resizeTargets(const VkContext& ctx, uint32_t width, uint32_t h
         }
     });
 
+    if (rtSet_ && cachedAssets_ && cachedAccel_) updateRtDescriptors(ctx, *cachedAssets_, *cachedAccel_);
     if (!postSets_.empty()) updatePostDescriptors(ctx);
     return imgFinal_.image != VK_NULL_HANDLE;
 }
@@ -1137,16 +1112,25 @@ bool RnlRenderer::prepareShowcase(const VkContext& ctx, const RenderSettings& se
     if ((wantRr || wantSr) && effMode != 0u) {
         opt = dlss_.queryOptimalSettings(targetW_, targetH_, effMode, wantRr);
     }
-    const uint32_t prevW = shwRenderW_;
-    const uint32_t prevH = shwRenderH_;
     if (!resizeShowcaseRenderTargets(ctx, opt.renderWidth, opt.renderHeight, targetW_, targetH_)) {
         return false;
     }
-    const bool wantMotionTlas = (settings.tier == RenderTier::Tier4Ultra) && settings.enableMotionBlur &&
-                                cachedAccel_ && cachedAccel_->hasTier4Motion && cachedAccel_->motionTlas.handle;
-    if (settings.tier == RenderTier::Tier4Ultra && cachedAssets_ && cachedAccel_ && wantMotionTlas != tier4BoundMotionTlas_) {
-        vkDeviceWaitIdle(ctx.device);
-        updateTier4Descriptors(ctx, *cachedAssets_, *cachedAccel_, wantMotionTlas);
+    if (cachedAssets_ && cachedAccel_) {
+        if (settings.tier == RenderTier::Tier3Neural) {
+            const bool wantClas = settings.enableClas && cachedAccel_->hasClas && cachedAccel_->tier3Tlas.handle;
+            if (wantClas != tier3BoundClas_) {
+                vkDeviceWaitIdle(ctx.device);
+                updateTier3Descriptors(ctx, *cachedAssets_, *cachedAccel_, wantClas);
+            }
+        } else if (settings.tier == RenderTier::Tier4Ultra) {
+            const bool wantClas = settings.enableClas && cachedAccel_->hasClas && cachedAccel_->tier4Tlas.handle;
+            const bool wantMotionTlas = wantClas && settings.enableMotionBlur &&
+                                        cachedAccel_->hasTier4Motion && cachedAccel_->motionTlas.handle;
+            if (wantMotionTlas != tier4BoundMotionTlas_ || wantClas != tier4BoundClas_) {
+                vkDeviceWaitIdle(ctx.device);
+                updateTier4Descriptors(ctx, *cachedAssets_, *cachedAccel_, wantMotionTlas, wantClas);
+            }
+        }
     }
     return true;
 }
@@ -1183,6 +1167,7 @@ bool RnlRenderer::resizeShowcaseRenderTargets(const VkContext& ctx, uint32_t ren
     shwRenderW_ = renderW;
     shwRenderH_ = renderH;
     showcaseTemporalId_ = 0;
+    accumCount_ = 0;
 
     VkImageUsageFlags rwUsage =
         VK_IMAGE_USAGE_STORAGE_BIT |
@@ -1230,8 +1215,8 @@ bool RnlRenderer::resizeShowcaseRenderTargets(const VkContext& ctx, uint32_t ren
 
     if (cachedAssets_ && cachedAccel_) {
         updateShowcaseDescriptors(ctx, *cachedAssets_, *cachedAccel_);
-        updateTier3Descriptors(ctx, *cachedAssets_, *cachedAccel_);
-        updateTier4Descriptors(ctx, *cachedAssets_, *cachedAccel_);
+        updateTier3Descriptors(ctx, *cachedAssets_, *cachedAccel_, tier3BoundClas_);
+        updateTier4Descriptors(ctx, *cachedAssets_, *cachedAccel_, tier4BoundMotionTlas_, tier4BoundClas_);
     }
     return imgShwDlssOut_.image != VK_NULL_HANDLE;
 }
@@ -1271,8 +1256,9 @@ void RnlRenderer::updateShowcaseDescriptors(const VkContext& ctx, const RnlGpuAs
         VkDescriptorImageInfo rmInfo{VK_NULL_HANDLE, imgShwReactive_.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo curNdInfo{VK_NULL_HANDLE, imgShwNormDepth_[pp].view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo prevNdInfo{VK_NULL_HANDLE, imgShwNormDepth_[prevPp].view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo ndcInfo{VK_NULL_HANDLE, imgShwNdcDepth_.view, VK_IMAGE_LAYOUT_GENERAL};
 
-        VkWriteDescriptorSet w[25]{};
+        VkWriteDescriptorSet w[26]{};
         auto setBuf = [&](uint32_t b, VkDescriptorType t, const VkDescriptorBufferInfo* bi) {
             w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, b, 0, 1, t, nullptr, bi, nullptr};
         };
@@ -1305,19 +1291,22 @@ void RnlRenderer::updateShowcaseDescriptors(const VkContext& ctx, const RnlGpuAs
         setBuf(22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &prevResInfo);
         setImg(23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &curNdInfo);
         setImg(24, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &prevNdInfo);
+        setImg(25, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ndcInfo);
 
-        vkUpdateDescriptorSets(ctx.device, 25, w, 0, nullptr);
+        vkUpdateDescriptorSets(ctx.device, 26, w, 0, nullptr);
     }
 }
 
-void RnlRenderer::updateTier3Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel) {
-    VkAccelerationStructureKHR t3As = (accel.hasClas && accel.tier3Tlas.handle) ? accel.tier3Tlas.handle : accel.tlas.handle;
+void RnlRenderer::updateTier3Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel, bool useClas) {
+    const bool activeClas = useClas && accel.hasClas && accel.tier3Tlas.handle;
+    tier3BoundClas_ = activeClas;
+    VkAccelerationStructureKHR t3As = activeClas ? accel.tier3Tlas.handle : accel.tlas.handle;
     VkBuffer clasVerts = (accel.hasClas && accel.clasVertexBuf.buffer) ? accel.clasVertexBuf.buffer : accel.triVertexBuf.buffer;
     VkBuffer clasTriBase = (accel.hasClas && accel.clasClusterTriBaseBuf.buffer) ? accel.clasClusterTriBaseBuf.buffer : accel.triIndexBuf.buffer;
     VkBuffer clasTriVerts = (accel.hasClas && accel.clasTriVertIndicesBuf.buffer) ? accel.clasTriVertIndicesBuf.buffer : accel.triIndexBuf.buffer;
-    VkBuffer nrcInfer = nrc_.isSupported() ? nrc_.inferWeightsBuffer() : paramsBuf_.buffer;
-    VkBuffer nrcSamples = nrc_.isSupported() ? nrc_.samplesBuffer() : paramsBuf_.buffer;
-    VkBuffer nrcCounters = nrc_.isSupported() ? nrc_.countersBuffer() : paramsBuf_.buffer;
+    VkBuffer nrcInfer = nrc_.isSupported() ? nrc_.inferWeightsBuffer() : dummySsbo_.buffer;
+    VkBuffer nrcSamples = nrc_.isSupported() ? nrc_.samplesBuffer() : dummySsbo_.buffer;
+    VkBuffer nrcCounters = nrc_.isSupported() ? nrc_.countersBuffer() : dummySsbo_.buffer;
 
     // 1. Caustics RT descriptor set
     if (causticRtSet_) {
@@ -1367,7 +1356,7 @@ void RnlRenderer::updateTier3Descriptors(const VkContext& ctx, const RnlGpuAsset
     }
 
     // 3. Tier 3 RT descriptor sets (need G-buffers allocated from prepareShowcase)
-    if (imgShwColorNoisy_.view == VK_NULL_HANDLE) return;
+    if (imgShwColorNoisy_.view == VK_NULL_HANDLE || !tier3Sets_[0] || !tier3Sets_[1]) return;
     for (int pp = 0; pp < 2; ++pp) {
         VkDescriptorSet ds = tier3Sets_[pp];
         int prevPp = 1 - pp;
@@ -1407,8 +1396,9 @@ void RnlRenderer::updateTier3Descriptors(const VkContext& ctx, const RnlGpuAsset
         VkDescriptorImageInfo prevNdInfo{VK_NULL_HANDLE, imgShwNormDepth_[prevPp].view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo specLutInfo{VK_NULL_HANDLE, spectralLut_.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo causMapInfo{VK_NULL_HANDLE, imgCausticMap_.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo ndcInfo{VK_NULL_HANDLE, imgShwNdcDepth_.view, VK_IMAGE_LAYOUT_GENERAL};
 
-        VkWriteDescriptorSet w[33]{};
+        VkWriteDescriptorSet w[34]{};
         auto setBuf = [&](uint32_t b, VkDescriptorType t, const VkDescriptorBufferInfo* bi) {
             w[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, b, 0, 1, t, nullptr, bi, nullptr};
         };
@@ -1448,31 +1438,34 @@ void RnlRenderer::updateTier3Descriptors(const VkContext& ctx, const RnlGpuAsset
         setBuf(30, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &nrcInfBi);
         setBuf(31, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &nrcSmpBi);
         setBuf(32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &nrcCntBi);
-        vkUpdateDescriptorSets(ctx.device, 33, w, 0, nullptr);
+        setImg(33, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ndcInfo);
+        vkUpdateDescriptorSets(ctx.device, 34, w, 0, nullptr);
     }
 }
 
-void RnlRenderer::updateTier4Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel, bool useMotionTlas) {
-    const bool activeMotion = useMotionTlas && accel.hasTier4Motion && accel.motionTlas.handle;
+void RnlRenderer::updateTier4Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel, bool useMotionTlas, bool useClas) {
+    const bool activeClas = useClas && accel.hasClas && accel.tier4Tlas.handle;
+    const bool activeMotion = activeClas && useMotionTlas && accel.hasTier4Motion && accel.motionTlas.handle;
+    tier4BoundClas_ = activeClas;
     tier4BoundMotionTlas_ = activeMotion;
     VkAccelerationStructureKHR t4MainAs =
         activeMotion ? accel.motionTlas.handle
-        : (accel.tier4Tlas.handle ? accel.tier4Tlas.handle : accel.tlas.handle);
+        : (activeClas ? accel.tier4Tlas.handle : accel.tlas.handle);
     VkAccelerationStructureKHR t4CaustAs =
-        accel.tier4Tlas.handle ? accel.tier4Tlas.handle
-        : ((accel.hasClas && accel.tier3Tlas.handle) ? accel.tier3Tlas.handle : accel.tlas.handle);
+        activeClas ? accel.tier4Tlas.handle
+        : accel.tlas.handle;
 
     VkBuffer clasVerts = (accel.hasTier4DynamicClas && accel.clasDynVertexBuf.buffer)
         ? accel.clasDynVertexBuf.buffer
         : ((accel.hasClas && accel.clasVertexBuf.buffer) ? accel.clasVertexBuf.buffer : accel.triVertexBuf.buffer);
     VkBuffer clasTriBase = (accel.hasClas && accel.clasClusterTriBaseBuf.buffer) ? accel.clasClusterTriBaseBuf.buffer : accel.triIndexBuf.buffer;
     VkBuffer clasTriVerts = (accel.hasClas && accel.clasTriVertIndicesBuf.buffer) ? accel.clasTriVertIndicesBuf.buffer : accel.triIndexBuf.buffer;
-    VkBuffer statMap = accel.tier4StaticSphereMapBuf.buffer ? accel.tier4StaticSphereMapBuf.buffer : accel.sphereMetaBuf.buffer;
-    VkBuffer heroMap = accel.tier4HeroSphereMapBuf.buffer ? accel.tier4HeroSphereMapBuf.buffer : accel.sphereMetaBuf.buffer;
-    VkBuffer nrcInf16 = nrc_.isSupported() ? nrc_.inferWeightsBuffer() : paramsBuf_.buffer;
+    VkBuffer statMap = accel.tier4StaticSphereMapBuf.buffer ? accel.tier4StaticSphereMapBuf.buffer : dummySsbo_.buffer;
+    VkBuffer heroMap = accel.tier4HeroSphereMapBuf.buffer ? accel.tier4HeroSphereMapBuf.buffer : dummySsbo_.buffer;
+    VkBuffer nrcInf16 = nrc_.isSupported() ? nrc_.inferWeightsBuffer() : dummySsbo_.buffer;
     VkBuffer nrcInf8  = nrc_.isFp8Supported() ? nrc_.inferWeightsFp8Buffer() : nrcInf16;
-    VkBuffer nrcSmp   = nrc_.isSupported() ? nrc_.samplesBuffer() : paramsBuf_.buffer;
-    VkBuffer nrcCnt   = nrc_.isSupported() ? nrc_.countersBuffer() : paramsBuf_.buffer;
+    VkBuffer nrcSmp   = nrc_.isSupported() ? nrc_.samplesBuffer() : dummySsbo_.buffer;
+    VkBuffer nrcCnt   = nrc_.isSupported() ? nrc_.countersBuffer() : dummySsbo_.buffer;
 
     if (tier4CausticRtSet_) {
         VkWriteDescriptorSetAccelerationStructureKHR asW{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
@@ -1817,12 +1810,19 @@ void RnlRenderer::renderToImages(
     const RnlView& view,
     const RnlView& prevView,
     const RnlOptrad& optrad,
-    const RenderSettings& settings)
+    const RenderSettings& settings,
+    uint32_t frameSlot)
 {
-    if (queryPoolValid_ && hasTimedFrame_ && cachedCtx_) {
+    const uint32_t slot = frameSlot & 1u;
+    const uint32_t qBase = slot * 4u;
+
+    // Cross-frame GPU barrier on single-buffered renderer/AS/NRC resources for kFramesInFlight > 1
+    cmdFullBarrier(cmd);
+
+    if (queryPoolValid_ && slotHasTimedFrame_[slot] && cachedCtx_) {
         uint64_t ts[4]{};
-        if (vkGetQueryPoolResults(cachedCtx_->device, queryPool_, 0, 4, sizeof(ts), ts, sizeof(uint64_t),
-                VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        if (vkGetQueryPoolResults(cachedCtx_->device, queryPool_, qBase, 4, sizeof(ts), ts, sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
             double nsToMs = double(timestampPeriodNs_) * 1e-6;
             if (ts[1] >= ts[0]) lastStats_.rtPassMs = float(double(ts[1] - ts[0]) * nsToMs);
             if (ts[2] >= ts[1]) lastStats_.dlssPassMs = float(double(ts[2] - ts[1]) * nsToMs);
@@ -1830,15 +1830,18 @@ void RnlRenderer::renderToImages(
             if (ts[3] >= ts[0]) lastStats_.totalGpuMs = float(double(ts[3] - ts[0]) * nsToMs);
         }
         lastStats_.reflex = dlss_.queryReflexTelemetry();
-        if (tier4CounterReadbackBuf_.allocInfo.pMappedData) {
-            vmaInvalidateAllocation(cachedCtx_->allocator, tier4CounterReadbackBuf_.allocation, 0, 16u);
-            const auto* cntPtr = static_cast<const uint32_t*>(tier4CounterReadbackBuf_.allocInfo.pMappedData);
+        if (slotRanAdaptive_[slot] && tier4CounterReadbackBuf_[slot].allocInfo.pMappedData) {
+            vmaInvalidateAllocation(cachedCtx_->allocator, tier4CounterReadbackBuf_[slot].allocation, 0, 16u);
+            const auto* cntPtr = static_cast<const uint32_t*>(tier4CounterReadbackBuf_[slot].allocInfo.pMappedData);
             lastStats_.adaptiveRayCount = cntPtr[1] * 2u;
+        } else {
+            lastStats_.adaptiveRayCount = 0u;
         }
     }
+    slotRanAdaptive_[slot] = false;
     if (queryPoolValid_) {
-        vkCmdResetQueryPool(cmd, queryPool_, 0, 4);
-        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, 0);
+        vkCmdResetQueryPool(cmd, queryPool_, qBase, 4);
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, qBase + 0);
     }
 
     auto packCam = [&](const RnlView& vw, float vp[4], float vd[4], float hv[4], float vv[4]) {
@@ -1864,7 +1867,7 @@ void RnlRenderer::renderToImages(
     fp.sampleBatch = settings.sampleBatch;
     fp.mode = static_cast<uint32_t>(settings.tier);
     fp.maxBounces = settings.maxBounces;
-    fp.genwormLssCount = static_cast<uint32_t>(scene.lssSegments.size() - 12); // coltop=12 at tail
+    fp.genwormLssCount = cachedAccel_ ? cachedAccel_->genwormLssCount : 0u;
     packCam(effView, fp.camVp, fp.camVdir, fp.camHvec, fp.camVvec);
     packCam(effPrevView, fp.prevCamVp, fp.prevCamVdir, fp.prevCamHvec, fp.prevCamVvec);
 
@@ -1889,8 +1892,15 @@ void RnlRenderer::renderToImages(
     lastStats_.dlssSrUsed = false;
     lastStats_.renderWidth = targetW_;
     lastStats_.renderHeight = targetH_;
+    lastStats_.tier3ClasActive = false;
+    lastStats_.clasClusterCount = 0u;
+    lastStats_.tier4MotionActive = false;
+    lastStats_.tier4Fp8NrcActive = false;
+    lastStats_.tier4AdaptiveActive = false;
+    lastStats_.tier4CausticsFloatActive = false;
 
     if (!isShowcase) {
+        lastStats_.adaptiveRayCount = 0u;
         cmdUploadUbo(cmd, paramsBuf_.buffer, &fp, sizeof(fp));
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtPipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, rtPipeLayout_, 0, 1, &rtSet_, 0, nullptr);
@@ -1899,11 +1909,11 @@ void RnlRenderer::renderToImages(
         accumCount_ += settings.sampleBatch;
 
         if (queryPoolValid_) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, 1);
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, 2);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, qBase + 1);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, qBase + 2);
         }
     } else {
-        // Tier 2 Blackwell Showcase (prepareShowcase must have been called before command buffer recording)
+        // Tier 2/3/4 Blackwell Showcase (prepareShowcase must have been called before command buffer recording)
         bool wantRr = settings.enableDlssRr && dlss_.hasDlssRr();
         bool wantSr = !wantRr && settings.dlssMode != 0u && dlss_.hasDlss();
         uint32_t renderW = (shwRenderW_ > 0) ? shwRenderW_ : targetW_;
@@ -1911,27 +1921,33 @@ void RnlRenderer::renderToImages(
         lastStats_.renderWidth = renderW;
         lastStats_.renderHeight = renderH;
 
+        bool isTier4 = (settings.tier == RenderTier::Tier4Ultra);
+        bool isTier3 = (settings.tier == RenderTier::Tier3Neural);
+        bool staticScene = !(isTier4 && (settings.enablePhysicsOrbit || settings.pedestalDisp > 1e-4f));
+        bool accumStatic = !wantRr && !wantSr && staticScene;
+        if (!accumStatic) accumCount_ = 0u;
+
         float jx = 0.0f, jy = 0.0f;
-        if (wantRr || wantSr || accumCount_ > 0u) {
+        if (wantRr || wantSr || accumStatic) {
             uint32_t hi = (showcaseTemporalId_ % 16u) + 1u;
             jx = haltonSeq(hi, 2u) - 0.5f;
             jy = haltonSeq(hi, 3u) - 0.5f;
         }
         bool doReset = settings.temporalReset || (showcaseTemporalId_ == 0u);
+        if (doReset) accumCount_ = 0u;
+
         uint32_t shwFlags = 0u;
         if (settings.enableSer) shwFlags |= 1u;
         if (settings.enableRestirDi) shwFlags |= 2u;
         if (settings.enableVirtualMv) shwFlags |= 4u;
         if (settings.pflareGamma <= 1.01f || settings.preserveHdrExtended) shwFlags |= 8u; // Linear HDR scRGB output
-        bool isTier4 = (settings.tier == RenderTier::Tier4Ultra);
-        bool isTier3 = (settings.tier == RenderTier::Tier3Neural);
         if (doReset) shwFlags |= 16u;
-        bool staticScene = !(isTier4 && (settings.enablePhysicsOrbit || settings.pedestalDisp > 1e-4f));
-        if (!wantRr && !wantSr && staticScene) shwFlags |= 32u; // Static progressive accum if DLSS off & scene static
-        if (!wantRr && wantSr) shwFlags |= 64u;  // Output inverted-Z NDC depth for sl.dlss SR
+        if (accumStatic) shwFlags |= 32u; // Static progressive accum if DLSS off & scene static
+        if (!wantRr && wantSr) shwFlags |= 64u;  // Output inverted-Z NDC depth in linear depth slot for legacy SR
 
         fp.width = renderW;
         fp.height = renderH;
+        fp.accumCount = accumCount_;
         fp.jitterNearFar[0] = jx;
         fp.jitterNearFar[1] = jy;
         fp.jitterNearFar[2] = 0.05f;
@@ -1943,14 +1959,16 @@ void RnlRenderer::renderToImages(
 
         cmdUploadUbo(cmd, paramsBuf_.buffer, &fp, sizeof(fp));
 
-        if (isTier4 && shwRenderW_ > 0 && tier4Pipe_ != VK_NULL_HANDLE) {
-            bool clasReady = settings.enableClas && cachedAccel_ && cachedAccel_->hasClas;
+        const bool canRunTier4 = isTier4 && shwRenderW_ > 0 && tier4Pipe_ != VK_NULL_HANDLE &&
+                                 cachedAccel_ && cachedAccel_->hasTier4DynamicClas;
+        if (canRunTier4) {
+            bool clasReady = tier4BoundClas_ && settings.enableClas && cachedAccel_->hasClas;
             bool nrcReady = settings.enableNrc && nrc_.isSupported();
             bool fp8Ready = nrcReady && settings.enableFp8Nrc && nrc_.isFp8Supported();
-            bool motionReady = settings.enableMotionBlur && cachedAccel_ && cachedAccel_->hasTier4Motion;
+            bool motionReady = clasReady && settings.enableMotionBlur && cachedAccel_->hasTier4Motion;
             bool dynUpdated = false;
 
-            if (cachedAccel_ && cachedCtx_) {
+            if (clasReady && cachedCtx_) {
                 cachedAccel_->updateTier4DynamicScene(
                     *cachedCtx_, cmd, settings.animTimeSec, settings.pedestalDisp,
                     settings.enablePhysicsOrbit, settings.enableMotionBlur, settings.shutterSpeed,
@@ -1959,15 +1977,15 @@ void RnlRenderer::renderToImages(
 
             float curT = settings.animTimeSec;
             float dtS = std::max(1e-4f, settings.animDtSec);
-            float shDt = settings.enableMotionBlur ? std::max(0.0f, dtS * settings.shutterSpeed) : 0.0f;
+            float shDt = motionReady ? std::max(0.0f, dtS * settings.shutterSpeed) : 0.0f;
             float a1 = 0.0f, y1 = 0.0f, a0 = 0.0f, y0 = 0.0f, ap = 0.0f, yp = 0.0f;
-            RnlAccelerationStructures::evalHeroSphereXform(curT, settings.enablePhysicsOrbit, a1, y1);
-            RnlAccelerationStructures::evalHeroSphereXform(curT - shDt, settings.enablePhysicsOrbit, a0, y0);
+            RnlAccelerationStructures::evalHeroSphereXform(curT, clasReady && settings.enablePhysicsOrbit, a1, y1);
+            RnlAccelerationStructures::evalHeroSphereXform(curT - shDt, clasReady && settings.enablePhysicsOrbit, a0, y0);
             float prevT = (doReset || !hasPrevHeroPose_) ? curT : prevHeroTimeSec_;
-            bool prevOrb = (doReset || !hasPrevHeroPose_) ? settings.enablePhysicsOrbit : prevOrbit_;
+            bool prevOrb = (doReset || !hasPrevHeroPose_) ? (clasReady && settings.enablePhysicsOrbit) : prevOrbit_;
             RnlAccelerationStructures::evalHeroSphereXform(prevT, prevOrb, ap, yp);
             prevHeroTimeSec_ = curT;
-            prevOrbit_ = settings.enablePhysicsOrbit;
+            prevOrbit_ = clasReady && settings.enablePhysicsOrbit;
             hasPrevHeroPose_ = true;
 
             uint32_t t4Flags = 0u;
@@ -1994,10 +2012,14 @@ void RnlRenderer::renderToImages(
             t4p.nrcWeightOffsets[3] = nrcReady ? nrc_.stepCount() : 0u;
             t4p.nrcBiasOffsets[3] = t4Flags;
             t4p.nrcFp8WeightOffsets[3] = kTier4AdaptiveBudget;
+            float curYawRad = settings.probeYawDeg * (3.14159265f / 180.0f);
+            float prevYawRad = (doReset || !hasPrevHeroPose_) ? curYawRad : prevProbeYawRad_;
+            prevProbeYawRad_ = curYawRad;
+
             t4p.optics[0] = settings.dispersionStrength;
             t4p.optics[1] = settings.causticIntensity;
             t4p.optics[2] = settings.shutterSpeed;
-            t4p.optics[3] = settings.probeYawDeg * (3.14159265f / 180.0f);
+            t4p.optics[3] = curYawRad;
             t4p.volEnv[0] = settings.sunBoost;
             t4p.volEnv[1] = settings.fogDensity;
             t4p.volEnv[2] = settings.fogAnisotropy;
@@ -2006,7 +2028,8 @@ void RnlRenderer::renderToImages(
             t4p.prevHero[0] = ap; t4p.prevHero[1] = yp; t4p.prevHero[2] = 512.0f; t4p.prevHero[3] = 512.0f;
             t4p.caustExtra[0] = 512.0f;
             t4p.caustExtra[1] = float(causticStep_);
-            t4p.caustExtra[2] = settings.causticIntensity;
+            t4p.caustExtra[2] = 1.0f;
+            t4p.caustExtra[3] = prevYawRad;
 
             cmdUploadUbo(cmd, tier4ExtraBuf_.buffer, &t4p, sizeof(t4p));
 
@@ -2103,22 +2126,31 @@ void RnlRenderer::renderToImages(
                 cmdFullBarrier(cmd);
 
                 VkBufferCopy cntCpy{0, 0, 16u};
-                vkCmdCopyBuffer(cmd, tier4ActiveCounterBuf_.buffer, tier4CounterReadbackBuf_.buffer, 1, &cntCpy);
+                vkCmdCopyBuffer(cmd, tier4ActiveCounterBuf_.buffer, tier4CounterReadbackBuf_[slot].buffer, 1, &cntCpy);
+                VkMemoryBarrier2 hostBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                hostBar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                hostBar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                hostBar.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                hostBar.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+                VkDependencyInfo depHost{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                depHost.memoryBarrierCount = 1; depHost.pMemoryBarriers = &hostBar;
+                vkCmdPipelineBarrier2(cmd, &depHost);
+                slotRanAdaptive_[slot] = true;
                 lastStats_.tier4AdaptiveActive = true;
             }
 
             if (nrcReady && cachedCtx_) {
-                nrc_.trainAndSyncInferWeights(*cachedCtx_, cmd, settings.nrcLearningRate);
+                nrc_.trainAndSyncInferWeights(*cachedCtx_, cmd, settings.nrcLearningRate, slot);
             }
-        } else if ((isTier3 || isTier4) && shwRenderW_ > 0) {
-            bool clasReady = settings.enableClas && cachedAccel_ && cachedAccel_->hasClas;
+        } else if ((isTier3 || isTier4) && shwRenderW_ > 0 && tier3Pipe_ != VK_NULL_HANDLE) {
+            bool clasReady = tier3BoundClas_ && settings.enableClas && cachedAccel_ && cachedAccel_->hasClas;
             bool nrcReady = settings.enableNrc && nrc_.isSupported();
             lastStats_.tier3ClasActive = clasReady;
             lastStats_.clasClusterCount = clasReady ? cachedAccel_->clasClusterCount : 0u;
 
             if (nrcReady) nrc_.prepareFrame(cmd);
 
-            if (settings.enableCaustics) {
+            if (settings.enableCaustics && causticRtPipe_ && causticResolvePipe_) {
                 vkCmdFillBuffer(cmd, causticAtomicBuf_.buffer, 0, 512u * 512u * 3u * sizeof(uint32_t), 0);
                 VkMemoryBarrier2 tBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
                 tBar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -2130,7 +2162,7 @@ void RnlRenderer::renderToImages(
                 vkCmdPipelineBarrier2(cmd, &dep);
 
                 struct CausticPush { uint32_t pw, ph, ms, fc; float ds, cb; } cp{
-                    512u, 512u, 512u, causticStep_, settings.dispersionStrength, settings.causticIntensity};
+                    512u, 512u, 512u, causticStep_, settings.dispersionStrength, 1.0f};
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, causticRtPipe_);
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, causticRtPipeLayout_, 0, 1, &causticRtSet_, 0, nullptr);
                 vkCmdPushConstants(cmd, causticRtPipeLayout_, VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0, sizeof(cp), &cp);
@@ -2149,7 +2181,7 @@ void RnlRenderer::renderToImages(
 
             uint32_t t3Flags = 0u;
             if (clasReady) t3Flags |= 1u;
-            if (settings.enableCaustics) t3Flags |= 2u;
+            if (settings.enableCaustics && causticRtPipe_ && causticResolvePipe_) t3Flags |= 2u;
             if (nrcReady) t3Flags |= 4u;
             if (settings.enableSpectral) t3Flags |= 8u;
 
@@ -2178,15 +2210,9 @@ void RnlRenderer::renderToImages(
             cmdFullBarrier(cmd);
 
             if (nrcReady && cachedCtx_) {
-                nrc_.trainAndSyncInferWeights(*cachedCtx_, cmd, settings.nrcLearningRate);
+                nrc_.trainAndSyncInferWeights(*cachedCtx_, cmd, settings.nrcLearningRate, slot);
             }
         } else if (shwRenderW_ > 0) {
-            lastStats_.tier3ClasActive = false;
-            lastStats_.clasClusterCount = 0u;
-            lastStats_.tier4MotionActive = false;
-            lastStats_.tier4Fp8NrcActive = false;
-            lastStats_.tier4AdaptiveActive = false;
-            lastStats_.tier4CausticsFloatActive = false;
             lastStats_.adaptiveRayCount = 0u;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, shwPipeline_);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, shwPipeLayout_, 0, 1, &shwSets_[showcasePingPong_], 0, nullptr);
@@ -2195,13 +2221,16 @@ void RnlRenderer::renderToImages(
         }
 
         if (queryPoolValid_) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, 1);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, qBase + 1);
         }
 
         bool dlssRan = false;
+        const bool wantDlssG = settings.enableDlssG && dlss_.hasDlssG();
+        if ((wantRr || wantSr || wantDlssG) && shwRenderW_ > 0) {
+            dlss_.setConstants(effView, effPrevView, jx, jy, 0.05f, 1000.0f, doReset);
+        }
         if ((wantRr || wantSr) && shwRenderW_ > 0) {
             uint32_t effMode = dlss_.resolveSupportedMode(targetW_, targetH_, settings.dlssMode, wantRr);
-            dlss_.setConstants(effView, effPrevView, jx, jy, 0.05f, 1000.0f, doReset);
             if (wantRr) {
                 DlssRrInputs rrIn{};
                 rrIn.colorIn = &imgShwColorNoisy_;
@@ -2216,7 +2245,7 @@ void RnlRenderer::renderToImages(
                 dlssRan = dlss_.evaluateDlssRr(cmd, renderW, renderH, targetW_, targetH_, effMode, effView, rrIn);
                 lastStats_.dlssRrUsed = dlssRan;
             } else if (wantSr) {
-                const AllocatedImage& srDepth = (isTier4 && imgShwNdcDepth_.image) ? imgShwNdcDepth_ : imgShwLinDepth_;
+                const AllocatedImage& srDepth = imgShwNdcDepth_.image ? imgShwNdcDepth_ : imgShwLinDepth_;
                 dlssRan = dlss_.evaluateDlssSr(cmd, renderW, renderH, targetW_, targetH_, effMode,
                     imgShwColorNoisy_, imgShwDlssOut_, srDepth, imgShwMotionVec_);
                 lastStats_.dlssSrUsed = dlssRan;
@@ -2225,21 +2254,23 @@ void RnlRenderer::renderToImages(
         }
 
         if (queryPoolValid_) {
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, 2);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, qBase + 2);
         }
 
         const AllocatedImage& srcHdr = dlssRan ? imgShwDlssOut_ : imgShwColorNoisy_;
-        VkImageBlit blit{};
-        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {int32_t(srcHdr.width), int32_t(srcHdr.height), 1};
-        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[1] = {int32_t(targetW_), int32_t(targetH_), 1};
-        vkCmdBlitImage(cmd, srcHdr.image, VK_IMAGE_LAYOUT_GENERAL, imgLinearHdr_.image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
-        cmdFullBarrier(cmd);
+        if (srcHdr.image && srcHdr.width > 0 && srcHdr.height > 0 && imgLinearHdr_.image) {
+            VkImageBlit blit{};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.srcOffsets[1] = {int32_t(srcHdr.width), int32_t(srcHdr.height), 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.dstOffsets[1] = {int32_t(targetW_), int32_t(targetH_), 1};
+            vkCmdBlitImage(cmd, srcHdr.image, VK_IMAGE_LAYOUT_GENERAL, imgLinearHdr_.image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+            cmdFullBarrier(cmd);
+        }
 
         showcasePingPong_ = 1u - showcasePingPong_;
         showcaseTemporalId_++;
-        accumCount_++;
+        if (accumStatic) accumCount_++;
     }
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, postPipeline_);
@@ -2294,8 +2325,8 @@ void RnlRenderer::renderToImages(
     }
 
     if (queryPoolValid_) {
-        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, 3);
-        hasTimedFrame_ = true;
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queryPool_, qBase + 3);
+        slotHasTimedFrame_[slot] = true;
     }
 }
 
@@ -2322,24 +2353,32 @@ bool RnlRenderer::renderFrameAndReadback(
         if (settings.tier != RenderTier::ReferenceParity) {
             dlss_.beginFrame(iter, false, false);
         }
+        const RnlView& iterPrevView = (iter == 0) ? prevView : view;
         ctx.immediateSubmit([&](VkCommandBuffer cmd) {
-            renderToImages(cmd, scene, view, prevView, optrad, s);
+            renderToImages(cmd, scene, view, iterPrevView, optrad, s, 0u);
         });
         remaining -= batch;
         ++iter;
     }
 
-    // Readback GPU query stats cleanly after final immediateSubmit completes
-    if (queryPoolValid_ && hasTimedFrame_) {
+    // Readback GPU query stats & adaptive ray counter cleanly after final immediateSubmit completes
+    if (queryPoolValid_ && slotHasTimedFrame_[0]) {
         uint64_t ts[4]{};
         if (vkGetQueryPoolResults(ctx.device, queryPool_, 0, 4, sizeof(ts), ts, sizeof(uint64_t),
-                VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
             double nsToMs = double(timestampPeriodNs_) * 1e-6;
             if (ts[1] >= ts[0]) lastStats_.rtPassMs = float(double(ts[1] - ts[0]) * nsToMs);
             if (ts[2] >= ts[1]) lastStats_.dlssPassMs = float(double(ts[2] - ts[1]) * nsToMs);
             if (ts[3] >= ts[2]) lastStats_.postPassMs = float(double(ts[3] - ts[2]) * nsToMs);
             if (ts[3] >= ts[0]) lastStats_.totalGpuMs = float(double(ts[3] - ts[0]) * nsToMs);
         }
+    }
+    if (slotRanAdaptive_[0] && tier4CounterReadbackBuf_[0].allocInfo.pMappedData) {
+        vmaInvalidateAllocation(ctx.allocator, tier4CounterReadbackBuf_[0].allocation, 0, 16u);
+        const auto* cntPtr = static_cast<const uint32_t*>(tier4CounterReadbackBuf_[0].allocInfo.pMappedData);
+        lastStats_.adaptiveRayCount = cntPtr[1] * 2u;
+    } else {
+        lastStats_.adaptiveRayCount = 0u;
     }
 
     size_t floats = size_t(targetW_) * size_t(targetH_) * 4;
@@ -2352,49 +2391,6 @@ bool RnlRenderer::renderFrameAndReadback(
         ctx.readbackImageData(imgFinal_, outFinalRgba->data(), floats * sizeof(float));
     }
     return ctx.validationErrorCount == 0;
-}
-
-void cmdComputeBarrier(VkCommandBuffer cmd) {
-    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di.memoryBarrierCount = 1;
-    di.pMemoryBarriers = &mb;
-    vkCmdPipelineBarrier2(cmd, &di);
-}
-
-void cmdUploadUbo(VkCommandBuffer cmd, VkBuffer buf, const void* data, VkDeviceSize size) {
-    vkCmdUpdateBuffer(cmd, buf, 0, size, data);
-    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    mb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    mb.dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    mb.dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT;
-    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di.memoryBarrierCount = 1;
-    di.pMemoryBarriers = &mb;
-    vkCmdPipelineBarrier2(cmd, &di);
-}
-
-RnlView adjustViewAspectForTarget(const RnlView& vw, uint32_t targetW, uint32_t targetH, bool isShowcase) {
-    if (!isShowcase || targetW == 0 || targetH == 0) return vw;
-    RnlView out = vw;
-    double vLen = std::sqrt(vw.vvec[0] * vw.vvec[0] + vw.vvec[1] * vw.vvec[1] + vw.vvec[2] * vw.vvec[2]);
-    double hLen = std::sqrt(vw.hvec[0] * vw.hvec[0] + vw.hvec[1] * vw.hvec[1] + vw.hvec[2] * vw.hvec[2]);
-    if (vLen > 1e-8 && hLen > 1e-8) {
-        double targetAspect = double(targetW) / double(targetH);
-        double desiredHLen = vLen * targetAspect;
-        double s = desiredHLen / hLen;
-        out.hvec[0] *= s;
-        out.hvec[1] *= s;
-        out.hvec[2] *= s;
-        out.hoff = 0.0;
-        out.voff = 0.0;
-    }
-    return out;
 }
 
 } // namespace rnl

@@ -207,8 +207,12 @@ float2 angmapUvTopDown(float3 dir)
 {
     float3 d = normalize(dir);
     float s = length(d.xy);
+    if (s <= 1e-6f)
+    {
+        return (d.z >= 0.0f) ? float2(0.5f, 0.5f) : float2(1.0f, 0.5f);
+    }
     float theta = atan2(s, clamp(d.z, -1.0f, 1.0f));
-    float r = (s > 1e-6f) ? (kInvTwoPi * theta / s) : (0.5f * kInvPi);
+    float r = kInvTwoPi * theta / s;
     float sb_u = 0.5f + d.x * r;
     float sb_v = 0.5f + d.y * r;
     return float2(sb_u, 1.0f - sb_v);

@@ -38,8 +38,13 @@ bool probeUvToDir(double uNorm, double vTopDown, Vec3& outDir, double& outTheta)
 void dirToProbeUvTopDown(const Vec3& dir, double& outU, double& outVTopDown) {
     Vec3 d = normalize(dir);
     double s = std::hypot(d.x, d.y);
+    if (s <= 1e-7) {
+        outU = (d.z >= 0.0) ? 0.5 : 1.0;
+        outVTopDown = 0.5;
+        return;
+    }
     double theta = std::atan2(s, std::clamp(d.z, -1.0, 1.0));
-    double r = (s > 1e-7) ? (0.15915494309189533577 * theta / s) : (0.5 / kPi);
+    double r = 0.15915494309189533577 * theta / s;
     double sb_u = 0.5 + d.x * r;
     double sb_v = 0.5 + d.y * r;
     outU = sb_u;
@@ -169,6 +174,12 @@ bool RnlGpuAssets::upload(
     const HdrImage& marble,
     const LdrImage& credits)
 {
+    destroy(ctx);
+    if (probe.width <= 0 || probe.height <= 0 || marble.width <= 0 || marble.height <= 0 ||
+        credits.width <= 0 || credits.height <= 0) {
+        return false;
+    }
+
     ProbeCpuAnalysis analysis = analyzeAndPreprocessProbe(probe);
     aliasIntegralCheck = analysis.integralCheck;
 
@@ -178,6 +189,7 @@ bool RnlGpuAssets::upload(
         VK_FORMAT_R32G32B32A32_SFLOAT,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         1);
+    if (!probeRaw.image || !probeRaw.view) { destroy(ctx); return false; }
     ctx.uploadImageData(probeRaw, probe.rgba.data(), probe.rgba.size() * sizeof(float), false);
 
     uint32_t mipLevels = static_cast<uint32_t>(std::floor(std::log2(std::max(probe.width, probe.height)))) + 1;
@@ -187,6 +199,7 @@ bool RnlGpuAssets::upload(
         VK_FORMAT_R32G32B32A32_SFLOAT,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         mipLevels);
+    if (!probeShowcase.image || !probeShowcase.view) { destroy(ctx); return false; }
     ctx.uploadImageData(probeShowcase, analysis.showcaseInpaintedRgba.data(),
         analysis.showcaseInpaintedRgba.size() * sizeof(float), true);
 
@@ -197,6 +210,7 @@ bool RnlGpuAssets::upload(
         VK_FORMAT_R32G32B32A32_SFLOAT,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         marbleMips);
+    if (!marbleTex.image || !marbleTex.view) { destroy(ctx); return false; }
     ctx.uploadImageData(marbleTex, marble.rgba.data(), marble.rgba.size() * sizeof(float), true);
 
     creditsTex = ctx.createImage(
@@ -205,6 +219,7 @@ bool RnlGpuAssets::upload(
         VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         1);
+    if (!creditsTex.image || !creditsTex.view) { destroy(ctx); return false; }
     ctx.uploadImageData(creditsTex, credits.rgba8.data(), credits.rgba8.size(), false);
 
     VkDeviceSize aliasBytes = analysis.aliasTable.size() * sizeof(GpuAliasEntry);
@@ -212,6 +227,7 @@ bool RnlGpuAssets::upload(
         aliasBytes,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    if (!probeAliasBuffer.buffer) { destroy(ctx); return false; }
     ctx.uploadBufferData(probeAliasBuffer, analysis.aliasTable.data(), aliasBytes);
 
     auto makeSampler = [&](VkFilter filter, VkSamplerMipmapMode mipMode, float maxLod) {
@@ -226,7 +242,7 @@ bool RnlGpuAssets::upload(
         sci.maxAnisotropy = (maxLod > 0.0f) ? 8.0f : 1.0f;
         sci.anisotropyEnable = (maxLod > 0.0f) ? VK_TRUE : VK_FALSE;
         VkSampler s = VK_NULL_HANDLE;
-        vkCreateSampler(ctx.device, &sci, nullptr, &s);
+        if (vkCreateSampler(ctx.device, &sci, nullptr, &s) != VK_SUCCESS) return VkSampler(VK_NULL_HANDLE);
         return s;
     };
 
@@ -234,7 +250,11 @@ bool RnlGpuAssets::upload(
     linearMipClampSampler = makeSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, 16.0f);
     nearestClampSampler = makeSampler(VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f);
 
-    return probeRaw.image != VK_NULL_HANDLE && probeAliasBuffer.buffer != VK_NULL_HANDLE;
+    if (!linearClampSampler || !linearMipClampSampler || !nearestClampSampler) {
+        destroy(ctx);
+        return false;
+    }
+    return true;
 }
 
 void RnlGpuAssets::destroy(const VkContext& ctx) {

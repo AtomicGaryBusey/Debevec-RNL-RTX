@@ -10,7 +10,7 @@ struct Tier4ExtraParams
     float4 volEnv;              // x=sunBoost, y=fogDensity, z=fogAnisotropy, w=timeSec
     float4 heroT;               // x=angleT0, y=liftT0, z=angleT1, w=liftT1
     float4 prevHero;            // x=prevAngle, y=prevLift, z=photonWidth, w=photonHeight
-    float4 caustExtra;          // x=mapSize, y=frameCounter, z=causticBoost, w=pad
+    float4 caustExtra;          // x=mapSize, y=frameCounter, z=causticBoost, w=prevProbeYawRad
 };
 
 // tier4Flags bits:

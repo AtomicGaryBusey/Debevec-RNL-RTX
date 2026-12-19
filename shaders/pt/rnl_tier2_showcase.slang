@@ -26,6 +26,7 @@
 [[vk::binding(22, 0)]] StructuredBuffer<EnvReservoir> gPrevReservoirs;
 [[vk::binding(23, 0)]] RWTexture2D<float4> gCurNormalDepth;
 [[vk::binding(24, 0)]] Texture2D<float4> gPrevNormalDepth;
+[[vk::binding(25, 0)]] RWTexture2D<float> gOutNdcDepth;
 
 struct PathPayload
 {
@@ -173,13 +174,22 @@ float3 sampleEnvImportanceDir(inout uint seed, out float pdf)
 
     bool ok;
     float3 d = probeUvTopDownToDir(uv, ok);
+    if (!ok)
+    {
+        float2 centerUv = float2((float(px) + 0.5f) / float(pw), (float(py) + 0.5f) / float(ph));
+        d = probeUvTopDownToDir(centerUv, ok);
+    }
     pdf = max(1e-7f, gProbeAlias[chosen].pdf);
     return d;
 }
 
-float3 sampleWardGlossyDir(float3 rd, float3 n, float roughness, inout uint seed)
+float3 sampleWardGlossyDir(float3 rd, float3 n, float roughness, inout uint seed, out float weight)
 {
-    if (roughness <= 1e-4f) return normalize(reflect(rd, n));
+    if (roughness <= 1e-4f)
+    {
+        weight = 1.0f;
+        return normalize(reflect(rd, n));
+    }
     float alpha = roughness;
     float alpha2 = alpha * alpha;
     float2 u = rand02(seed);
@@ -189,8 +199,18 @@ float3 sampleWardGlossyDir(float3 rd, float3 n, float roughness, inout uint seed
     float3 t, b;
     buildOrthonormalBasis(n, t, b);
     float3 h = normalize(n + d * (cos(phi) * t + sin(phi) * b));
+    float3 v = -rd;
+    float vh = dot(v, h);
+    float vn = max(1e-4f, dot(v, n));
     float3 refl = normalize(reflect(rd, h));
-    if (dot(refl, n) <= 1e-4f) refl = normalize(reflect(rd, n));
+    float ln = dot(refl, n);
+    if (vh <= 1e-5f || ln <= 1e-4f)
+    {
+        weight = 0.0f;
+        return refl;
+    }
+    float hn = max(0.0f, dot(h, n));
+    weight = clamp((vh * hn * hn * hn) / vn, 0.0f, 1.0f);
     return refl;
 }
 
@@ -252,6 +272,7 @@ void rgTier2Showcase()
         gOutSpecAlbedo[pix] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         gOutNormalRoughness[pix] = float4(0.0f, 0.0f, 1.0f, 1.0f);
         gOutLinearDepth[pix] = encodeDlssDepth(gParams.jitterNearFar.w, gParams.jitterNearFar, gParams.showcaseFlags);
+        gOutNdcDepth[pix] = encodeDlssDepth(gParams.jitterNearFar.w, gParams.jitterNearFar, gParams.showcaseFlags | 64u);
         gOutMotionVectors[pix] = mv;
         gOutSpecHitDist[pix] = gParams.jitterNearFar.w;
         gOutReactiveMask[pix] = 0.0f;
@@ -267,7 +288,7 @@ void rgTier2Showcase()
         gCurNormalDepth[pix] = float4(0.0f, 0.0f, 1.0f, gParams.jitterNearFar.w);
 
         float3 outL = envRad;
-        if (accumStatic && gParams.accumCount > 0u)
+        if (accumStatic && !temporalReset && gParams.accumCount > 0u)
         {
             float3 prev = gOutColorNoisy[pix].rgb;
             outL = lerp(prev, envRad, 1.0f / float(gParams.accumCount + 1u));
@@ -314,11 +335,12 @@ void rgTier2Showcase()
         gRough = (pMat.roughness > 0.0f) ? clamp(pMat.roughness, 0.04f, 0.95f) : ((pMat.specularity > 0.02f) ? 0.04f : 0.92f);
     }
 
-    // Specular probe / motion vector setup
+    // Specular probe / motion vector setup (subtract jittered current UV matching jittered hit.worldPos)
+    float2 curJitUv = (float2(pix) + 0.5f + jitter) * gParams.invRenderSize;
     float2 surfPrevUv;
     float surfPrevZ;
     bool okSurfPrev = projectWorldToUv(hit.worldPos, gParams.prevCamVp, gParams.prevCamVdir, gParams.prevCamHvec, gParams.prevCamVvec, surfPrevUv, surfPrevZ);
-    float2 surfMv = okSurfPrev ? (surfPrevUv - curUv) : float2(0.0f, 0.0f);
+    float2 surfMv = okSurfPrev ? (surfPrevUv - curJitUv) : float2(0.0f, 0.0f);
     float2 finalMv = surfMv;
     float firstSpecHitDist = hit.t;
 
@@ -361,6 +383,7 @@ void rgTier2Showcase()
     gOutSpecAlbedo[pix] = float4(gSpecAlbedo, 1.0f);
     gOutNormalRoughness[pix] = float4(pNorm, gRough);
     gOutLinearDepth[pix] = encodeDlssDepth(pViewZ, gParams.jitterNearFar, gParams.showcaseFlags);
+    gOutNdcDepth[pix] = encodeDlssDepth(pViewZ, gParams.jitterNearFar, gParams.showcaseFlags | 64u);
     gOutMotionVectors[pix] = finalMv;
     gOutSpecHitDist[pix] = firstSpecHitDist;
     gOutReactiveMask[pix] = reactiveMask;
@@ -419,7 +442,17 @@ void rgTier2Showcase()
                 if (!skipBoxEnvDirect)
                 {
                     float3 envPt = intersectBoxEnvPoint(curRo, curRd, gParams.boxEnvMin.xyz, gParams.boxEnvMax.xyz);
-                    L += throughput * sampleProbeShowcase(envPt);
+                    float3 envRad = sampleProbeShowcase(envPt);
+                    if (prevWasSpecularOrPrimary)
+                    {
+                        L += throughput * envRad;
+                    }
+                    else
+                    {
+                        float pdfLight = envPdfSolidAngle(curRd);
+                        float wBsdf = (prevBsdfPdf * prevBsdfPdf) / max(1e-12f, prevBsdfPdf * prevBsdfPdf + pdfLight * pdfLight);
+                        L += throughput * envRad * wBsdf;
+                    }
                 }
                 break;
             }
@@ -441,7 +474,7 @@ void rgTier2Showcase()
                     }
                     else
                     {
-                        float pdfLight = envPdfSolidAngle(normalize(curHit.worldPos));
+                        float pdfLight = envPdfSolidAngle(curRd);
                         float wBsdf = (prevBsdfPdf * prevBsdfPdf) / max(1e-12f, prevBsdfPdf * prevBsdfPdf + pdfLight * pdfLight);
                         L += throughput * envRad * wBsdf;
                     }
@@ -460,7 +493,7 @@ void rgTier2Showcase()
 
         if (mat.type == MAT_DIELECTRIC)
         {
-            bool entering = (insideSphereIdx != curHit.sphereIdx) && (dot(curRd, curHit.geomNormal) < 0.0f);
+            bool entering = (curHit.sphereIdx >= 0) ? (insideSphereIdx != curHit.sphereIdx) : (dot(curRd, curHit.geomNormal) < 0.0f);
             float3 n = entering ? curHit.geomNormal : -curHit.geomNormal;
             float cos1 = clamp(abs(dot(curRd, n)), 0.0f, 1.0f);
             float ior = mat.specularity;
@@ -559,7 +592,6 @@ void rgTier2Showcase()
             if (enableRestir && !temporalReset)
             {
                 float wStream = bestTargetPdf * W_comb * float(M_cand);
-                bool fromNeighbor = false;
 
                 int2 prevBasePx = int2(floor(surfPrevUv * float2(gParams.width, gParams.height)));
                 for (int nbi = 0; nbi < 3; ++nbi)
@@ -579,40 +611,35 @@ void rgTier2Showcase()
 
                     uint nbIdx = uint(nbPx.y) * gParams.width + uint(nbPx.x);
                     EnvReservoir nb = gPrevReservoirs[nbIdx];
-                    if (nb.M == 0u || nb.wSum <= 0.0f) continue;
+                    if (nb.M == 0u) continue;
 
                     uint nbM = min(nb.M, (nbi == 0) ? 20u : 8u);
+                    // Always include neighbor's M even if its reservoir was occluded (prevents survivorship bias)
+                    totalM += nbM;
+                    if (nb.wSum <= 0.0f) continue;
+
                     float nbCos = max(0.0f, dot(n, nb.sampleDir));
                     float nbPHat = 0.0f;
-                    if (nbCos > 0.0f)
+                    // Test target visibility before merging so occluded neighbors never steal probability mass
+                    if (nbCos > 0.0f && !isOccludedBeforeBoxEnv(curHit.worldPos + n * 2e-4f, nb.sampleDir, 2e-4f))
                     {
                         float3 envHit = intersectBoxEnvPoint(curHit.worldPos, nb.sampleDir, gParams.boxEnvMin.xyz, gParams.boxEnvMax.xyz);
                         nbPHat = luminanceRad(diffWeight * (nbCos * kInvPi) * sampleProbeShowcase(envHit));
                     }
                     float nbWeight = nbPHat * nb.wSum * float(nbM);
                     wStream += nbWeight;
-                    totalM += nbM;
                     if (wStream > 0.0f && rand01(seed) * wStream <= nbWeight)
                     {
                         bestDir = nb.sampleDir;
                         bestTargetPdf = nbPHat;
-                        fromNeighbor = true;
                     }
                 }
 
-                if (fromNeighbor && bestTargetPdf > 0.0f && isOccludedBeforeBoxEnv(curHit.worldPos + n * 2e-4f, bestDir, 2e-4f))
-                {
-                    W_comb = 0.0f;
-                    bestTargetPdf = 0.0f;
-                }
-                else
-                {
-                    W_comb = (bestTargetPdf > 1e-7f && totalM > 0u) ? (wStream / (float(totalM) * bestTargetPdf)) : 0.0f;
-                }
+                W_comb = (bestTargetPdf > 1e-7f && totalM > 0u) ? (wStream / (float(totalM) * bestTargetPdf)) : 0.0f;
             }
 
-            // Clamp W_comb conservatively to avoid rare ReSTIR fireflies
-            W_comb = min(W_comb, 20.0f);
+            // Generous safety cap preserves median ~68.6 sr dark-sky weights while guarding degenerate PDFs
+            W_comb = min(W_comb, 500.0f);
             res.sampleDir = bestDir;
             res.wSum = W_comb;
             res.targetPdf = bestTargetPdf;
@@ -661,9 +688,12 @@ void rgTier2Showcase()
         float xi = rand01(seed);
         if (xi < specProb && specProb > 1e-6f)
         {
-            throughput *= (specWeight / specProb);
+            float wardW;
+            float3 specDir = sampleWardGlossyDir(curRd, n, mat.roughness, seed, wardW);
+            if (wardW <= 1e-6f) break;
+            throughput *= (specWeight / specProb) * wardW;
             curRo = curHit.worldPos + n * 2e-4f;
-            curRd = sampleWardGlossyDir(curRd, n, mat.roughness, seed);
+            curRd = specDir;
             prevWasSpecularOrPrimary = true;
             skipBoxEnvDirect = false;
         }
@@ -698,7 +728,7 @@ void rgTier2Showcase()
     if (peakL > 64.0f) L *= (64.0f / peakL);
 
     float3 outL = L;
-    if (accumStatic && gParams.accumCount > 0u)
+    if (accumStatic && !temporalReset && gParams.accumCount > 0u)
     {
         float3 prev = gOutColorNoisy[pix].rgb;
         outL = lerp(prev, L, 1.0f / float(gParams.accumCount + 1u));

@@ -44,7 +44,13 @@ public:
     const VkShaderModuleCreateInfo& imguiFragCreateInfo(VkFormat swapFmt) const;
 
 private:
-    bool ensurePipeline(const VkContext& ctx, VkFormat fmt);
+    struct FormatPipelines {
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VkPipeline compPipe = VK_NULL_HANDLE;
+    };
+
+    const FormatPipelines* ensurePipeline(const VkContext& ctx, VkFormat fmt);
 
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkShaderModule vertMod_ = VK_NULL_HANDLE;
@@ -52,15 +58,7 @@ private:
     VkShaderModule compFragMod_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayout_ = VK_NULL_HANDLE;
-    VkDescriptorPool descPool_ = VK_NULL_HANDLE;
-    VkDescriptorSet descSet_ = VK_NULL_HANDLE;
-    VkImageView boundSrcView_ = VK_NULL_HANDLE;
-    VkImageView boundHudlessView_ = VK_NULL_HANDLE;
-    VkImageView boundUiView_ = VK_NULL_HANDLE;
-
-    VkPipeline pipe_ = VK_NULL_HANDLE;
-    VkPipeline compPipe_ = VK_NULL_HANDLE;
-    VkFormat pipeFormat_ = VK_FORMAT_UNDEFINED;
+    std::vector<FormatPipelines> pipelines_;
 
     std::vector<uint32_t> imguiScRgbSpv_;
     std::vector<uint32_t> imguiHdr10Spv_;

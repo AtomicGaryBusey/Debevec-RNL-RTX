@@ -28,18 +28,29 @@ float3 evalCieXyzForWavelength(float lambdaNm)
     return max(float3(0.0f, 0.0f, 0.0f), float3(x, y, z) * d65);
 }
 
-// Convert continuous spectral weight f(lambda) to weighted Linear Rec.709 increment.
-// Factor accounts for uniform stratified integration over [380, 780] nm with CIE Y normalization.
-float3 wavelengthToLinearRec709Weight(float lambdaNm)
+// Non-negative CIE XYZ integration weight for continuous uniform sampling over [380, 780] nm.
+// Exact continuous normalization so f(lambda)=1 integrates to D65 XYZ (0.95047, 1.00000, 1.08883)
+// -> Linear Rec.709 (1.00000, 1.00000, 1.00000). Safe to accumulate/splat without negative clipping.
+float3 wavelengthToCieXyzWeight(float lambdaNm)
 {
-    float3 xyz = evalCieXyzForWavelength(lambdaNm);
-    // Exact integral normalization over [380, 780] nm so f(lambda)=1 -> (1.0000, 1.0000, 1.0000)
-    const float3 exactCalib = float3(3.7275914f, 3.8692886f, 3.5917524f);
-    float3 rgb = float3(
+    const float3 xyzCalib = float3(3.7060908f, 3.7701237f, 3.5784833f);
+    return evalCieXyzForWavelength(lambdaNm) * xyzCalib;
+}
+
+// Exact CIE XYZ (D65) -> Linear Rec.709 matrix (matches spectral_lut.cpp).
+float3 cieXyzToLinearRec709(float3 xyz)
+{
+    return float3(
          3.2404542f * xyz.x - 1.5371385f * xyz.y - 0.4985314f * xyz.z,
         -0.9692660f * xyz.x + 1.8760108f * xyz.y + 0.0415560f * xyz.z,
          0.0556434f * xyz.x - 0.2040259f * xyz.y + 1.0572252f * xyz.z);
-    return rgb * exactCalib;
+}
+
+// Convert continuous spectral weight f(lambda) to signed Linear Rec.709 increment.
+// Factor accounts for continuous uniform stratified integration over [380, 780] nm.
+float3 wavelengthToLinearRec709Weight(float lambdaNm)
+{
+    return cieXyzToLinearRec709(wavelengthToCieXyzWeight(lambdaNm));
 }
 
 // Query 64^3 Jakob-Hanika LUT for 4 hero wavelengths at once
@@ -65,16 +76,18 @@ float evalSpectralMono(Texture3D<float4> lut, SamplerState linSamp, float3 linRg
     return v.x;
 }
 
-// Convert 4-wavelength hero sample vector back into Linear Rec.709 RGB
+// Convert 4-wavelength hero sample vector back into signed Linear Rec.709 RGB.
+// Intentionally unclamped per sample to prevent monochromatic gamut-clipping energy inflation;
+// clamp negative out-of-gamut excursions only after multi-bounce / multi-sample resolve.
 float3 heroToLinearRec709(float4 heroEnergy, float4 lambdasNm)
 {
-    float3 sumRgb = float3(0.0f, 0.0f, 0.0f);
+    float3 sumXyz = float3(0.0f, 0.0f, 0.0f);
     [ForceUnroll]
     for (int i = 0; i < 4; ++i)
     {
-        sumRgb += heroEnergy[i] * wavelengthToLinearRec709Weight(lambdasNm[i]);
+        sumXyz += heroEnergy[i] * wavelengthToCieXyzWeight(lambdasNm[i]);
     }
-    return max(float3(0.0f, 0.0f, 0.0f), sumRgb * 0.25f);
+    return cieXyzToLinearRec709(sumXyz * 0.25f);
 }
 
 // Cauchy chromatic dispersion formula calibrated around 587.6 nm (Helium d-line).

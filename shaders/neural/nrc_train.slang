@@ -20,6 +20,7 @@ struct NrcTrainPush
 [[vk::binding(1, 0)]] RWByteAddressBuffer gGradsTrain;
 [[vk::binding(2, 0)]] StructuredBuffer<NrcTrainSample> gSamples;
 [[vk::binding(3, 0)]] RWStructuredBuffer<NrcCounters> gCounters;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> gStepState;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -28,6 +29,10 @@ void csNrcTrain(uint3 tid : SV_DispatchThreadID)
     uint idx = tid.x;
     uint avail = min(gCounters[0].sampleCount, min(pc.maxSamples, kNrcMaxSamples));
     if (avail == 0u || idx >= avail) return;
+    if (idx == 0u)
+    {
+        gStepState[0] = gStepState[0] + 1u;
+    }
 
     NrcTrainSample s = gSamples[idx];
     if (s.valid == 0u || any(!isfinite(s.targetRad)) || any(!isfinite(s.worldPos))) return;
@@ -55,16 +60,18 @@ void csNrcTrain(uint3 tid : SV_DispatchThreadID)
     float4 pred = float4(float(predVec[0]), float(predVec[1]), float(predVec[2]), float(predVec[3]));
     if (any(!isfinite(pred))) return;
 
+    // Detached-prediction relative L2 loss (Mueller et al. 2021): unbiased on noisy 1-SPP MC targets
     float invBatch = kNrcLossScale / float(max(1u, avail));
-    float4 grad = rtxns::mlp::LossDerivFromVector<4, rtxns::mlp::L2Relative<float, 4>>(
-        target, pred, float4(invBatch, invBatch, invBatch, 0.0f));
+    float3 predPos = max(float3(0.0f, 0.0f, 0.0f), pred.xyz);
+    float relDenom = dot(predPos, predPos) + 0.01f;
+    float4 grad = float4((pred.xyz - target.xyz) * (2.0f * invBatch / relDenom), 0.0f);
     if (any(!isfinite(grad))) return;
 
     grad = clamp(grad, float4(-64.0f, -64.0f, -64.0f, -64.0f), float4(64.0f, 64.0f, 64.0f, 64.0f));
     model.backward(x, hiddenAct, outAct, CoopVec<half, 4>(half(grad.x), half(grad.y), half(grad.z), half(0.0)));
 
-    float3 diff = max(float3(0.0f, 0.0f, 0.0f), pred.xyz) - target.xyz;
-    float relErr = dot(diff, diff) / (dot(target.xyz, target.xyz) + 0.01f);
+    float3 diff = predPos - target.xyz;
+    float relErr = dot(diff, diff) / relDenom;
     if (isfinite(relErr) && idx < 64u)
     {
         // Lightweight diagnostic loss telemetry from first 64 threads to avoid heavy atomic contention
@@ -72,13 +79,11 @@ void csNrcTrain(uint3 tid : SV_DispatchThreadID)
         uint fixedVal = uint(cur * 1000.0f);
         uint prev;
         InterlockedAdd(gCounters[0].lossCount, 1u, prev);
-        // Reuse totalWeightHalfCount? No, encode fixed-point in unused bytes or accumulate safely:
-        // Use separate uint counter via WaveActiveSum -> single atomic
         uint waveFixed = WaveActiveSum(fixedVal);
         if (WaveIsFirstLane())
         {
             uint dummy;
-            InterlockedAdd(gCounters[0].totalWeightHalfCount, waveFixed, dummy);
+            InterlockedAdd(gCounters[0].lossFixedSum, waveFixed, dummy);
         }
     }
 }

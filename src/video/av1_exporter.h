@@ -93,6 +93,7 @@ private:
     VmaAllocation videoSrcAlloc_ = VK_NULL_HANDLE;
 
     static constexpr uint32_t kDpbCount = 2;
+    bool separateDpbImages_ = true;
     VkImage dpbImages_[kDpbCount]{};
     VkImageView dpbViews_[kDpbCount]{};
     VmaAllocation dpbAllocs_[kDpbCount]{};

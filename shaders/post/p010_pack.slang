@@ -2,8 +2,8 @@
 
 [[vk::binding(0, 0)]] Texture2D<float4> gSrcHdr;
 [[vk::binding(1, 0)]] Texture2D<float4> gCreditsTex;
-[[vk::binding(2, 0)]] RWTexture2D<unorm float> gDstY;
-[[vk::binding(3, 0)]] RWTexture2D<unorm float2> gDstUV;
+[[vk::image_format("r16")]] [[vk::binding(2, 0)]] RWTexture2D<unorm float> gDstY;
+[[vk::image_format("rg16")]] [[vk::binding(3, 0)]] RWTexture2D<unorm float2> gDstUV;
 
 struct P010Push
 {
@@ -117,7 +117,12 @@ void csPackP010(uint3 tid : SV_DispatchThreadID)
     if (p00.x + 1u < pc.width && p00.y + 1u < pc.height)
         gDstY[p11] = pack10MsbToUnorm16(uint(round(64.0f + 876.0f * clamp(lumaBt2020Ncl(pq11), 0.0f, 1.0f))));
 
-    float3 avgNits = 0.25f * (n00 + n10 + n01 + n11);
+    // Cosited-left (AVCHROMA_LOC_LEFT / AV1 CSP_VERTICAL): [1,2,1]/4 horizontal centered on p00.x, [1,1]/2 vertical
+    uint2 pm0 = uint2((p00.x > 0u) ? (p00.x - 1u) : 0u, p00.y);
+    uint2 pm1 = uint2(pm0.x, p01.y);
+    float3 nm0 = sampleLinearBt2020Pixel(pm0);
+    float3 nm1 = sampleLinearBt2020Pixel(pm1);
+    float3 avgNits = 0.125f * (nm0 + nm1) + 0.25f * (n00 + n01) + 0.125f * (n10 + n11);
     float3 pqAvg = linearNitsToPq(avgNits);
     float yAvg = lumaBt2020Ncl(pqAvg);
     float cb = clamp((pqAvg.b - yAvg) / 1.8814f, -0.5f, 0.5f);

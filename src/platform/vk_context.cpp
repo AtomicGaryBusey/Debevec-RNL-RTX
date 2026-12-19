@@ -115,7 +115,11 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
 
         sl::Result slRes = slInit(slPref, sl::kSDKVersion);
         if (slRes == sl::Result::eOk) {
-            HMODULE slMod = LoadLibraryA("sl.interposer.dll");
+            HMODULE slMod = GetModuleHandleA("sl.interposer.dll");
+            if (!slMod) {
+                slMod = LoadLibraryA("sl.interposer.dll");
+                slInterposerModOwned_ = slMod;
+            }
             if (slMod) {
                 slGipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(slMod, "vkGetInstanceProcAddr"));
                 if (slGipa) {
@@ -143,6 +147,7 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
             if (err) *err = "glfwInit failed";
             return false;
         }
+        glfwInitialized_ = true;
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         glfwWindowHint(GLFW_AUTO_ICONIFY, GLFW_FALSE);
         windowedW_ = static_cast<int>(desc.windowWidth);
@@ -157,7 +162,9 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
             if (err) *err = "glfwCreateWindow failed";
             return false;
         }
-        glfwGetWindowPos(window, &windowedX_, &windowedY_);
+        if (!glfwGetWindowAttrib(window, GLFW_ICONIFIED)) {
+            glfwGetWindowPos(window, &windowedX_, &windowedY_);
+        }
         if (desc.fullscreen) {
             setFullscreen(true);
         }
@@ -172,6 +179,19 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
         if (std::strcmp(l.layerName, "VK_LAYER_KHRONOS_validation") == 0) hasVal = true;
     }
 
+    uint32_t instExtPropCount = 0;
+    vkEnumerateInstanceExtensionProperties(nullptr, &instExtPropCount, nullptr);
+    std::vector<VkExtensionProperties> instExtProps(instExtPropCount);
+    if (instExtPropCount > 0) {
+        vkEnumerateInstanceExtensionProperties(nullptr, &instExtPropCount, instExtProps.data());
+    }
+    auto hasInstExt = [&](const char* name) {
+        for (const auto& ep : instExtProps) {
+            if (std::strcmp(ep.extensionName, name) == 0) return true;
+        }
+        return false;
+    };
+
     std::vector<const char*> instExts = {
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
         VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
@@ -179,6 +199,10 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
         VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
         VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME,
     };
+    if (hasInstExt(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+        instExts.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+        hasGetSurfaceCaps2_ = true;
+    }
     if (!desc.headless) {
         uint32_t glfwExtCount = 0;
         const char** glfwExts = glfwGetRequiredInstanceExtensions(&glfwExtCount);
@@ -305,10 +329,12 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
     VkPhysicalDeviceRayQueryFeaturesKHR rqFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, &serNvFeat};
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, &rqFeat};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &rtFeat};
-    VkPhysicalDeviceVulkan12Features v12Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &asFeat};
+    VkPhysicalDeviceVulkan11Features v11Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &asFeat};
+    VkPhysicalDeviceVulkan12Features v12Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v11Feat};
     VkPhysicalDeviceVulkan13Features v13Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &v12Feat};
     VkPhysicalDeviceVulkan14Features v14Feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, &v13Feat};
-    VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v14Feat};
+    const bool hasApi14 = (caps.apiVersion >= VK_API_VERSION_1_4);
+    VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, hasApi14 ? static_cast<void*>(&v14Feat) : static_cast<void*>(&v13Feat)};
     vkGetPhysicalDeviceFeatures2(physicalDevice, &feat2);
 
     caps.hasLss = (lssFeat.linearSweptSpheres == VK_TRUE);
@@ -362,14 +388,10 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
 
     std::vector<const char*> devExts = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-        VK_KHR_PRESENT_ID_EXTENSION_NAME,
-        VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
         VK_KHR_RAY_QUERY_EXTENSION_NAME,
-        VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME,
-        VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
     };
     auto tryAddExt = [&](const char* name) {
         if (!hasDevExt(name)) return false;
@@ -380,6 +402,11 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
         }
         return true;
     };
+    const bool enPresentId = tryAddExt(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+    const bool enRepComp = tryAddExt(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME);
+    const bool enUil = caps.hasUnifiedImageLayouts && tryAddExt(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+    caps.hasUnifiedImageLayouts = enUil;
+    tryAddExt(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     const bool enLss = (caps.hasLss || caps.hasSpheres) && tryAddExt(VK_NV_RAY_TRACING_LINEAR_SWEPT_SPHERES_EXTENSION_NAME);
     const bool enClas = caps.hasClas && tryAddExt(VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME);
     const bool enPtlas = caps.hasPtlas && tryAddExt(VK_NV_PARTITIONED_ACCELERATION_STRUCTURE_EXTENSION_NAME);
@@ -395,7 +422,8 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
     caps.hasShaderAtomicFloat = enAtomicFloat &&
         (atomicFloatFeat.shaderBufferFloat32AtomicAdd == VK_TRUE) &&
         (atomicFloatFeat.shaderImageFloat32AtomicAdd == VK_TRUE);
-    const bool enPresentWait2 = (presentId2Feat.presentId2 == VK_TRUE) && (presentWait2Feat.presentWait2 == VK_TRUE)
+    const bool enPresentWait2 = hasGetSurfaceCaps2_ &&
+        (presentId2Feat.presentId2 == VK_TRUE) && (presentWait2Feat.presentWait2 == VK_TRUE)
         && hasDevExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && hasDevExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME)
         && tryAddExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && tryAddExt(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
     caps.hasPresentWait2 = enPresentWait2;
@@ -428,7 +456,13 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
             if (slGetFeatureRequirements(feat, req) == sl::Result::eOk) {
                 for (uint32_t ei = 0; ei < req.vkNumDeviceExtensions; ++ei) {
                     const char* extName = req.vkDeviceExtensions[ei];
-                    if (extName && std::find_if(devExts.begin(), devExts.end(), [&](const char* e) {
+                    if (!extName) continue;
+                    // Vulkan 1.2 core bufferDeviceAddress conflicts with VK_EXT_buffer_device_address (VUID-04748)
+                    if (std::strcmp(extName, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0 ||
+                        std::strcmp(extName, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) {
+                        continue;
+                    }
+                    if (std::find_if(devExts.begin(), devExts.end(), [&](const char* e) {
                             return std::strcmp(e, extName) == 0;
                         }) == devExts.end()) {
                         tryAddExt(extName);
@@ -444,12 +478,22 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
     std::vector<VkQueueFamilyProperties> qfs(qfCount);
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &qfCount, qfs.data());
 
-    graphicsFamily = 0;
+    graphicsFamily = UINT32_MAX;
     for (uint32_t i = 0; i < qfCount; ++i) {
         if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+            if (surface != VK_NULL_HANDLE) {
+                VkBool32 surfSupported = VK_FALSE;
+                if (vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, &surfSupported) != VK_SUCCESS || !surfSupported) {
+                    continue;
+                }
+            }
             graphicsFamily = i;
             break;
         }
+    }
+    if (graphicsFamily == UINT32_MAX) {
+        if (err) *err = "No Vulkan graphics+compute queue family supporting surface presentation found";
+        return false;
     }
     for (uint32_t i = 0; i < qfCount; ++i) {
         const auto fl = qfs[i].queueFlags;
@@ -495,9 +539,15 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
     // Disable unsupported optional features explicitly & chain ONLY enabled extensions
     asFeat.accelerationStructureIndirectBuild = VK_FALSE;
     asFeat.accelerationStructureHostCommands = VK_FALSE;
+    v11Feat.storageBuffer16BitAccess = v11Feat.storageBuffer16BitAccess ? VK_TRUE : VK_FALSE;
+    v11Feat.uniformAndStorageBuffer16BitAccess = v11Feat.uniformAndStorageBuffer16BitAccess ? VK_TRUE : VK_FALSE;
+    v11Feat.shaderDrawParameters = v11Feat.shaderDrawParameters ? VK_TRUE : VK_FALSE;
     v12Feat.bufferDeviceAddress = VK_TRUE;
     v13Feat.synchronization2 = VK_TRUE;
     v13Feat.dynamicRendering = VK_TRUE;
+    if (hasApi14) {
+        v14Feat.pushDescriptor = v14Feat.pushDescriptor ? VK_TRUE : VK_FALSE;
+    }
 
     void* devNext = nullptr;
     auto chainFeat = [&](void* s) {
@@ -522,15 +572,16 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
     if (enClas) chainFeat(&clasFeat);
     if (enPtlas) chainFeat(&ptlasFeat);
     if (enSerNv) chainFeat(&serNvFeat);
-    chainFeat(&repCompFeat);
-    chainFeat(&presentIdFeat);
-    chainFeat(&uilFeat);
+    if (enRepComp) chainFeat(&repCompFeat);
+    if (enPresentId) chainFeat(&presentIdFeat);
+    if (enUil) chainFeat(&uilFeat);
     chainFeat(&rqFeat);
     chainFeat(&rtFeat);
     chainFeat(&asFeat);
+    chainFeat(&v11Feat);
     chainFeat(&v12Feat);
     chainFeat(&v13Feat);
-    chainFeat(&v14Feat);
+    if (hasApi14) chainFeat(&v14Feat);
     feat2.pNext = devNext;
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &feat2};
@@ -684,11 +735,11 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
         displayHdr_ = queryDisplayHdrInfo();
         int fbW = 0, fbH = 0;
         glfwGetFramebufferSize(window, &fbW, &fbH);
-        uint32_t swW = (fbW > 0) ? static_cast<uint32_t>(fbW) : desc.windowWidth;
-        uint32_t swH = (fbH > 0) ? static_cast<uint32_t>(fbH) : desc.windowHeight;
-        if (!createOrRecreateSwapchain(swW, swH, desc.preferHdr, desc.preferHdr10Pq)) {
-            if (err) *err = "createOrRecreateSwapchain failed";
-            return false;
+        if (fbW > 0 && fbH > 0) {
+            if (!createOrRecreateSwapchain(static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH), desc.preferHdr, desc.preferHdr10Pq)) {
+                if (err) *err = "createOrRecreateSwapchain failed";
+                return false;
+            }
         }
     }
 
@@ -697,20 +748,23 @@ bool VkContext::init(const VkContextInitDesc& desc, std::string* err) {
 }
 
 void VkContext::shutdown() {
-    if (!initialized_ && !device && !instance) return;
+    if (!initialized_ && !device && !instance && !window && !streamlineActive_ && !glfwInitialized_) return;
     if (device) vkDeviceWaitIdle(device);
 
     if (osHdrModified_) {
-        setWindowsHdrEnabled(initialOsHdrEnabled_);
-        osHdrModified_ = false;
+        restoreInitialWindowsHdr();
     }
 
     destroySwapchain();
 
-    if (immediateFence) { vkDestroyFence(device, immediateFence, nullptr); immediateFence = VK_NULL_HANDLE; }
-    if (immediatePool) { vkDestroyCommandPool(device, immediatePool, nullptr); immediatePool = VK_NULL_HANDLE; }
+    if (immediateFence && device) { vkDestroyFence(device, immediateFence, nullptr); immediateFence = VK_NULL_HANDLE; }
+    if (immediatePool && device) { vkDestroyCommandPool(device, immediatePool, nullptr); immediatePool = VK_NULL_HANDLE; }
     if (allocator) { vmaDestroyAllocator(allocator); allocator = VK_NULL_HANDLE; }
     if (streamlineActive_) { slShutdown(); streamlineActive_ = false; }
+    if (slInterposerModOwned_) {
+        FreeLibrary(static_cast<HMODULE>(slInterposerModOwned_));
+        slInterposerModOwned_ = nullptr;
+    }
     if (device) { vkDestroyDevice(device, nullptr); device = VK_NULL_HANDLE; }
     if (surface && instance) { vkDestroySurfaceKHR(instance, surface, nullptr); surface = VK_NULL_HANDLE; }
     if (debugMessenger_ && instance && vkDestroyDebugUtilsMessengerEXT) {
@@ -718,7 +772,8 @@ void VkContext::shutdown() {
         debugMessenger_ = VK_NULL_HANDLE;
     }
     if (instance) { vkDestroyInstance(instance, nullptr); instance = VK_NULL_HANDLE; }
-    if (window) { glfwDestroyWindow(window); window = nullptr; glfwTerminate(); }
+    if (window) { glfwDestroyWindow(window); window = nullptr; }
+    if (glfwInitialized_) { glfwTerminate(); glfwInitialized_ = false; }
     initialized_ = false;
 }
 
@@ -809,13 +864,25 @@ bool VkContext::createOrRecreateSwapchain(uint32_t width, uint32_t height, bool 
     desiredUsage &= surfCaps.supportedUsageFlags;
 
     VkSwapchainKHR oldSwp = swapchain;
+    bool oldSwpRetired = false;
     VkSurfaceFormatKHR chosen{};
     VkSwapchainKHR newSwp = VK_NULL_HANDLE;
     VkResult lastRes = VK_ERROR_INITIALIZATION_FAILED;
     bool pw2Used = false;
 
+    bool surfaceSupportsPw2 = false;
+    if (caps.hasPresentWait2 && !caps.dlssGLoaded && hasGetSurfaceCaps2_ && vkGetPhysicalDeviceSurfaceCapabilities2KHR) {
+        VkSurfaceCapabilitiesPresentWait2KHR pw2Caps{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR};
+        VkSurfaceCapabilitiesPresentId2KHR pid2Caps{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR, &pw2Caps};
+        VkSurfaceCapabilities2KHR surfCaps2{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, &pid2Caps};
+        VkPhysicalDeviceSurfaceInfo2KHR surfInfo2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};
+        surfInfo2.surface = surface;
+        if (vkGetPhysicalDeviceSurfaceCapabilities2KHR(physicalDevice, &surfInfo2, &surfCaps2) == VK_SUCCESS) {
+            surfaceSupportsPw2 = (pid2Caps.presentId2Supported == VK_TRUE) && (pw2Caps.presentWait2Supported == VK_TRUE);
+        }
+    }
     const VkSwapchainCreateFlagsKHR wantPw2Flags =
-        (caps.hasPresentWait2 && !caps.dlssGLoaded)
+        surfaceSupportsPw2
         ? (VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR)
         : 0;
 
@@ -834,9 +901,10 @@ bool VkContext::createOrRecreateSwapchain(uint32_t width, uint32_t height, bool 
         sci.compositeAlpha = compAlpha;
         sci.presentMode = presentMode;
         sci.clipped = VK_TRUE;
-        sci.oldSwapchain = oldSwp;
+        sci.oldSwapchain = oldSwpRetired ? VK_NULL_HANDLE : oldSwp;
 
         lastRes = vkCreateSwapchainKHR(device, &sci, nullptr, &newSwp);
+        if (oldSwp != VK_NULL_HANDLE) oldSwpRetired = true;
         if (lastRes == VK_SUCCESS && newSwp != VK_NULL_HANDLE) {
             chosen = cand;
             pw2Used = (wantPw2Flags != 0);
@@ -844,6 +912,7 @@ bool VkContext::createOrRecreateSwapchain(uint32_t width, uint32_t height, bool 
         }
         if (wantPw2Flags != 0) {
             sci.flags = 0;
+            sci.oldSwapchain = VK_NULL_HANDLE;
             lastRes = vkCreateSwapchainKHR(device, &sci, nullptr, &newSwp);
             if (lastRes == VK_SUCCESS && newSwp != VK_NULL_HANDLE) {
                 chosen = cand;
@@ -856,6 +925,14 @@ bool VkContext::createOrRecreateSwapchain(uint32_t width, uint32_t height, bool 
         newSwp = VK_NULL_HANDLE;
     }
     if (lastRes != VK_SUCCESS || newSwp == VK_NULL_HANDLE) {
+        if (oldSwp && oldSwpRetired) {
+            for (auto iv : swapchainViews) vkDestroyImageView(device, iv, nullptr);
+            swapchainViews.clear();
+            swapchainImages.clear();
+            vkDestroySwapchainKHR(device, oldSwp, nullptr);
+            swapchain = VK_NULL_HANDLE;
+            swapchainPresentWait2Active = false;
+        }
         return false;
     }
     swapchainPresentWait2Active = pw2Used;
@@ -926,8 +1003,17 @@ bool VkContext::setFullscreen(bool enable) {
     if (device) vkDeviceWaitIdle(device);
 
     if (enable) {
-        glfwGetWindowPos(window, &windowedX_, &windowedY_);
-        glfwGetWindowSize(window, &windowedW_, &windowedH_);
+        if (!glfwGetWindowAttrib(window, GLFW_ICONIFIED)) {
+            int wx = windowedX_, wy = windowedY_, ww = windowedW_, wh = windowedH_;
+            glfwGetWindowPos(window, &wx, &wy);
+            glfwGetWindowSize(window, &ww, &wh);
+            if (ww >= 320 && wh >= 240 && wx > -16000 && wy > -16000) {
+                windowedX_ = wx;
+                windowedY_ = wy;
+                windowedW_ = ww;
+                windowedH_ = wh;
+            }
+        }
         GLFWmonitor* mon = findBestMonitorForWindow(window);
         const GLFWvidmode* vm = mon ? glfwGetVideoMode(mon) : nullptr;
         if (!mon || !vm) return false;
@@ -936,7 +1022,9 @@ bool VkContext::setFullscreen(bool enable) {
     } else {
         int restoreW = std::max(320, windowedW_);
         int restoreH = std::max(240, windowedH_);
-        glfwSetWindowMonitor(window, nullptr, windowedX_, windowedY_, restoreW, restoreH, GLFW_DONT_CARE);
+        int restoreX = (windowedX_ > -16000) ? windowedX_ : 100;
+        int restoreY = (windowedY_ > -16000) ? windowedY_ : 100;
+        glfwSetWindowMonitor(window, nullptr, restoreX, restoreY, restoreW, restoreH, GLFW_DONT_CARE);
         fullscreen_ = false;
     }
     return true;
@@ -981,13 +1069,19 @@ struct RnlSetHdrState {
 #endif
 
 bool findMonitorDisplayConfigTarget(HMONITOR hmon, const WCHAR* gdiDeviceName, LUID& outAdapterId, UINT32& outTargetId) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
     UINT32 numPaths = 0, numModes = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
-        return false;
+    LONG qres = ERROR_INSUFFICIENT_BUFFER;
+    for (int attempt = 0; attempt < 4 && qres == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+            return false;
+        }
+        paths.resize(numPaths);
+        modes.resize(numModes);
+        qres = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr);
     }
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+    if (qres != ERROR_SUCCESS) {
         return false;
     }
     for (UINT32 i = 0; i < numPaths; ++i) {
@@ -1009,6 +1103,30 @@ bool findMonitorDisplayConfigTarget(HMONITOR hmon, const WCHAR* gdiDeviceName, L
     return false;
 }
 
+bool setDisplayConfigHdrState(LUID adapterId, UINT32 targetId, bool enable) {
+    RnlSetHdrState hdrState{};
+    hdrState.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(16); // SET_HDR_STATE
+    hdrState.header.size = sizeof(hdrState);
+    hdrState.header.adapterId = adapterId;
+    hdrState.header.id = targetId;
+    hdrState.enableHdr = enable ? 1u : 0u;
+    LONG res = DisplayConfigSetDeviceInfo(&hdrState.header);
+    if (res == ERROR_SUCCESS) {
+        return true;
+    }
+    // Only fall back to legacy SET_ADVANCED_COLOR_STATE on OS builds without SET_HDR_STATE (never toggle Win11 ACM)
+    if (res == ERROR_NOT_SUPPORTED) {
+        DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE advState{};
+        advState.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+        advState.header.size = sizeof(advState);
+        advState.header.adapterId = adapterId;
+        advState.header.id = targetId;
+        advState.enableAdvancedColor = enable ? 1u : 0u;
+        return DisplayConfigSetDeviceInfo(&advState.header) == ERROR_SUCCESS;
+    }
+    return false;
+}
+
 } // namespace
 
 DisplayHdrInfo VkContext::querySystemDisplayHdrInfo(void* hwndOpt) {
@@ -1022,6 +1140,7 @@ DisplayHdrInfo VkContext::querySystemDisplayHdrInfo(void* hwndOpt) {
         return info;
     }
 
+    bool haveInfo2 = false;
     LUID adapterId{};
     UINT32 targetId = 0;
     if (findMonitorDisplayConfigTarget(hmon, mi.szDevice, adapterId, targetId)) {
@@ -1031,10 +1150,11 @@ DisplayHdrInfo VkContext::querySystemDisplayHdrInfo(void* hwndOpt) {
         info2.header.adapterId = adapterId;
         info2.header.id = targetId;
         if (DisplayConfigGetDeviceInfo(&info2.header) == ERROR_SUCCESS) {
-            info.osHdrSupported = (info2.highDynamicRangeSupported != 0) ||
-                                  (info2.advancedColorSupported != 0 && info2.advancedColorLimitedByPolicy == 0);
-            info.osHdrEnabled = (info2.highDynamicRangeUserEnabled != 0) || (info2.activeColorMode == 2u);
-            info.osWcgEnabled = (info2.wideColorUserEnabled != 0) || (info2.activeColorMode == 1u);
+            haveInfo2 = true;
+            info.osHdrSupported = (info2.highDynamicRangeSupported != 0) && (info2.advancedColorLimitedByPolicy == 0);
+            info.osHdrEnabled = (info2.activeColorMode == 2u) ||
+                                (info2.highDynamicRangeSupported != 0 && info2.highDynamicRangeUserEnabled != 0);
+            info.osWcgEnabled = (info2.activeColorMode == 1u) || (info2.wideColorUserEnabled != 0);
         } else {
             DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO info1{};
             info1.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
@@ -1042,9 +1162,9 @@ DisplayHdrInfo VkContext::querySystemDisplayHdrInfo(void* hwndOpt) {
             info1.header.adapterId = adapterId;
             info1.header.id = targetId;
             if (DisplayConfigGetDeviceInfo(&info1.header) == ERROR_SUCCESS) {
-                info.osHdrSupported = (info1.advancedColorSupported != 0) && (info1.advancedColorForceDisabled == 0);
-                info.osHdrEnabled = (info1.advancedColorEnabled != 0);
                 info.osWcgEnabled = (info1.wideColorEnforced != 0);
+                info.osHdrSupported = (info1.advancedColorSupported != 0) && (info1.advancedColorForceDisabled == 0) && !info.osWcgEnabled;
+                info.osHdrEnabled = (info1.advancedColorEnabled != 0) && !info.osWcgEnabled;
             }
         }
 
@@ -1074,8 +1194,7 @@ DisplayHdrInfo VkContext::querySystemDisplayHdrInfo(void* hwndOpt) {
                             if (od1.MinLuminance >= 0.0f && od1.MinLuminance < 10.0f) info.minLuminance = od1.MinLuminance;
                             if (od1.MaxLuminance > 50.0f) info.maxLuminance = od1.MaxLuminance;
                             if (od1.MaxFullFrameLuminance > 50.0f) info.maxFullFrameLuminance = od1.MaxFullFrameLuminance;
-                            if (od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-                                od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+                            if (!haveInfo2 && od1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
                                 info.osHdrEnabled = true;
                             }
                         }
@@ -1111,12 +1230,13 @@ bool VkContext::setWindowsHdrEnabled(bool enable) {
     }
 
     DisplayHdrInfo before = queryDisplayHdrInfo();
-    if (!osHdrModified_) {
-        initialOsHdrEnabled_ = before.osHdrEnabled;
-    }
     if (before.osHdrEnabled == enable) {
         displayHdr_ = before;
         return true;
+    }
+    if (enable && !before.osHdrSupported) {
+        displayHdr_ = before;
+        return false;
     }
 
     LUID adapterId{};
@@ -1125,29 +1245,37 @@ bool VkContext::setWindowsHdrEnabled(bool enable) {
         return false;
     }
 
-    bool ok = false;
-    RnlSetHdrState hdrState{};
-    hdrState.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(16); // SET_HDR_STATE
-    hdrState.header.size = sizeof(hdrState);
-    hdrState.header.adapterId = adapterId;
-    hdrState.header.id = targetId;
-    hdrState.enableHdr = enable ? 1u : 0u;
-    if (DisplayConfigSetDeviceInfo(&hdrState.header) == ERROR_SUCCESS) {
-        ok = true;
-    } else {
-        DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE advState{};
-        advState.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
-        advState.header.size = sizeof(advState);
-        advState.header.adapterId = adapterId;
-        advState.header.id = targetId;
-        advState.enableAdvancedColor = enable ? 1u : 0u;
-        ok = (DisplayConfigSetDeviceInfo(&advState.header) == ERROR_SUCCESS);
-    }
-
+    bool ok = setDisplayConfigHdrState(adapterId, targetId, enable);
     if (ok) {
-        osHdrModified_ = true;
-        Sleep(120);
-        displayHdr_ = queryDisplayHdrInfo();
+        if (!osHdrModified_) {
+            initialOsHdrEnabled_ = before.osHdrEnabled;
+            modifiedHdrAdapterLow_ = adapterId.LowPart;
+            modifiedHdrAdapterHigh_ = adapterId.HighPart;
+            modifiedHdrTargetId_ = targetId;
+            osHdrModified_ = true;
+        }
+        for (int wait = 0; wait < 12; ++wait) {
+            Sleep(50);
+            displayHdr_ = queryDisplayHdrInfo();
+            if (displayHdr_.osHdrEnabled == enable) break;
+        }
+    }
+    return ok;
+}
+
+bool VkContext::restoreInitialWindowsHdr() {
+    if (!osHdrModified_) return true;
+    LUID adapterId{};
+    adapterId.LowPart = modifiedHdrAdapterLow_;
+    adapterId.HighPart = modifiedHdrAdapterHigh_;
+    bool ok = setDisplayConfigHdrState(adapterId, modifiedHdrTargetId_, initialOsHdrEnabled_);
+    osHdrModified_ = false;
+    if (ok) {
+        for (int wait = 0; wait < 12; ++wait) {
+            Sleep(50);
+            displayHdr_ = queryDisplayHdrInfo();
+            if (displayHdr_.osHdrEnabled == initialOsHdrEnabled_) break;
+        }
     }
     return ok;
 }
@@ -1260,7 +1388,10 @@ AllocatedImage VkContext::createImage(
     ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     ivci.format = format;
     ivci.subresourceRange = {aspect, 0, mipLevels, 0, 1};
-    vkCreateImageView(device, &ivci, nullptr, &out.view);
+    if (vkCreateImageView(device, &ivci, nullptr, &out.view) != VK_SUCCESS) {
+        vmaDestroyImage(allocator, out.image, out.allocation);
+        return {};
+    }
     return out;
 }
 
@@ -1297,12 +1428,18 @@ void VkContext::immediateSubmit(const std::function<void(VkCommandBuffer cmd)>& 
 }
 
 void VkContext::uploadBufferData(AllocatedBuffer& dst, const void* data, VkDeviceSize size) const {
+    if (!dst.buffer || !data || size == 0) return;
     AllocatedBuffer stg = createBuffer(
         size,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+    if (!stg.buffer || !stg.allocInfo.pMappedData) {
+        destroyBuffer(stg);
+        return;
+    }
     std::memcpy(stg.allocInfo.pMappedData, data, static_cast<size_t>(size));
+    vmaFlushAllocation(allocator, stg.allocation, 0, size);
     immediateSubmit([&](VkCommandBuffer cmd) {
         VkBufferCopy copy{0, 0, size};
         vkCmdCopyBuffer(cmd, stg.buffer, dst.buffer, 1, &copy);
@@ -1316,12 +1453,18 @@ void VkContext::uploadImageData(
     VkDeviceSize byteSize,
     bool generateMips) const
 {
+    if (!dst.image || !pixels || byteSize == 0) return;
     AllocatedBuffer stg = createBuffer(
         byteSize,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
+    if (!stg.buffer || !stg.allocInfo.pMappedData) {
+        destroyBuffer(stg);
+        return;
+    }
     std::memcpy(stg.allocInfo.pMappedData, pixels, static_cast<size_t>(byteSize));
+    vmaFlushAllocation(allocator, stg.allocation, 0, byteSize);
 
     immediateSubmit([&](VkCommandBuffer cmd) {
         cmdTransitionGeneral(cmd, dst.image, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1362,12 +1505,17 @@ void VkContext::uploadImageData(
 }
 
 void VkContext::readbackImageData(const AllocatedImage& src, void* outPixels, VkDeviceSize byteSize) const {
+    if (!src.image || !outPixels || byteSize == 0) return;
     AllocatedBuffer stg = createBuffer(
         byteSize,
         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
         VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
         true);
+    if (!stg.buffer || !stg.allocInfo.pMappedData) {
+        destroyBuffer(stg);
+        return;
+    }
     immediateSubmit([&](VkCommandBuffer cmd) {
         cmdTransitionGeneral(cmd, src.image, VK_IMAGE_LAYOUT_GENERAL,
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,

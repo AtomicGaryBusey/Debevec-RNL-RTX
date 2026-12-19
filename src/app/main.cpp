@@ -49,6 +49,25 @@ bool endsWithIgnoreCase(const std::string& s, const char* suffix) {
     return true;
 }
 
+template <typename Fn>
+struct ScopeGuard {
+    Fn fn;
+    bool active = true;
+    explicit ScopeGuard(Fn&& f) : fn(std::move(f)) {}
+    ~ScopeGuard() { if (active) fn(); }
+    void dismiss() { active = false; }
+};
+template <typename Fn>
+ScopeGuard<Fn> makeScopeGuard(Fn&& fn) { return ScopeGuard<Fn>(std::move(fn)); }
+
+float parseFiniteFloat(const char* s, float fallback, float lo, float hi) {
+    if (!s || !*s) return fallback;
+    char* end = nullptr;
+    float v = std::strtof(s, &end);
+    if (end == s || !std::isfinite(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
+
 bool saveImageRgbaFloat(const std::string& path, int w, int h, const std::vector<float>& rgba, bool applyGammaIfRaw) {
     if (endsWithIgnoreCase(path, ".hdr")) {
         std::string err;
@@ -108,11 +127,11 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--hdr-nits" && i + 1 < argc) {
-            exportMaxNits = std::clamp(std::strtof(argv[++i], nullptr), 100.0f, 4000.0f);
+            exportMaxNits = parseFiniteFloat(argv[++i], exportMaxNits, 100.0f, 4000.0f);
         }
-        else if (a == "--frame" && i + 1 < argc) settings.frameIndex = std::clamp(std::atoi(argv[++i]), 0, 2621);
+        else if (a == "--frame" && i + 1 < argc) settings.frameIndex = std::atoi(argv[++i]);
         else if (a == "--spp" && i + 1 < argc) headlessSpp = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
-        else if (a == "--exposure" && i + 1 < argc) settings.exposureScale = std::strtof(argv[++i], nullptr);
+        else if (a == "--exposure" && i + 1 < argc) settings.exposureScale = parseFiniteFloat(argv[++i], settings.exposureScale, 0.01f, 32.0f);
         else if (a == "--no-pflare") settings.enablePflare = false;
         else if (a == "--no-dlss-rr") settings.enableDlssRr = false;
         else if (a == "--no-ser") settings.enableSer = false;
@@ -131,12 +150,12 @@ int main(int argc, char** argv) {
         else if (a == "--no-orbit") settings.enablePhysicsOrbit = false;
         else if (a == "--no-fp8") settings.enableFp8Nrc = false;
         else if (a == "--no-adaptive") settings.enableAdaptiveRt = false;
-        else if (a == "--fog" && i + 1 < argc) settings.fogDensity = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 0.25f);
-        else if (a == "--probe-yaw" && i + 1 < argc) settings.probeYawDeg = std::strtof(argv[++i], nullptr);
-        else if (a == "--sun-boost" && i + 1 < argc) settings.sunBoost = std::clamp(std::strtof(argv[++i], nullptr), 0.2f, 6.0f);
-        else if (a == "--disp" && i + 1 < argc) settings.pedestalDisp = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 2.0f);
-        else if (a == "--dispersion" && i + 1 < argc) settings.dispersionStrength = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 0.06f);
-        else if (a == "--caustic" && i + 1 < argc) settings.causticIntensity = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 5.0f);
+        else if (a == "--fog" && i + 1 < argc) settings.fogDensity = parseFiniteFloat(argv[++i], settings.fogDensity, 0.0f, 0.25f);
+        else if (a == "--probe-yaw" && i + 1 < argc) settings.probeYawDeg = parseFiniteFloat(argv[++i], settings.probeYawDeg, -3600.0f, 3600.0f);
+        else if (a == "--sun-boost" && i + 1 < argc) settings.sunBoost = parseFiniteFloat(argv[++i], settings.sunBoost, 0.2f, 6.0f);
+        else if (a == "--disp" && i + 1 < argc) settings.pedestalDisp = parseFiniteFloat(argv[++i], settings.pedestalDisp, 0.0f, 2.0f);
+        else if (a == "--dispersion" && i + 1 < argc) settings.dispersionStrength = parseFiniteFloat(argv[++i], settings.dispersionStrength, 0.0f, 0.06f);
+        else if (a == "--caustic" && i + 1 < argc) settings.causticIntensity = parseFiniteFloat(argv[++i], settings.causticIntensity, 0.0f, 5.0f);
         else if (a == "--res" && i + 1 < argc) {
             std::string r = argv[++i];
             auto xPos = r.find('x');
@@ -162,8 +181,8 @@ int main(int argc, char** argv) {
             std::string rg = argv[++i];
             auto colon = rg.find(':');
             if (colon != std::string::npos) {
-                exportStart = std::clamp(std::atoi(rg.substr(0, colon).c_str()), 0, 2621);
-                exportCount = std::clamp(std::atoi(rg.substr(colon + 1).c_str()), 1, 2622 - exportStart);
+                exportStart = std::atoi(rg.substr(0, colon).c_str());
+                exportCount = std::atoi(rg.substr(colon + 1).c_str());
             }
         }
         else if (a == "--shaders" && i + 1 < argc) shaderDir = argv[++i];
@@ -194,6 +213,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "loadAnimVf failed: %s\n", err.c_str());
         return 1;
     }
+    const int maxViewIdx = static_cast<int>(views.size()) - 1;
+    settings.frameIndex = std::clamp(settings.frameIndex, 0, maxViewIdx);
+    exportStart = std::clamp(exportStart, 0, maxViewIdx);
+    exportCount = std::clamp(exportCount, 1, static_cast<int>(views.size()) - exportStart);
 
     rnl::RnlScene scene;
     if (!rnl::loadRnlScene(sourceDir, scene, &err)) {
@@ -228,8 +251,11 @@ int main(int argc, char** argv) {
     initDesc.windowHeight = 820;
     if (!vk.init(initDesc, &err)) {
         std::fprintf(stderr, "VkContext init failed: %s\n", err.c_str());
+        vk.shutdown();
         return 1;
     }
+    auto vkGuard = makeScopeGuard([&]() { vk.shutdown(); });
+
     if (!headless && cliSyncOsHdr && cliHdrPref >= 0 && vk.displayHdr().osHdrSupported) {
         if (vk.setWindowsHdrEnabled(cliHdrPref == 1)) {
             vk.createOrRecreateSwapchain(vk.swapchainExtent.width, vk.swapchainExtent.height, cliHdrPref == 1, cliHdr10);
@@ -237,13 +263,15 @@ int main(int argc, char** argv) {
     }
 
     rnl::RnlGpuAssets gpuAssets;
+    auto assetsGuard = makeScopeGuard([&]() { gpuAssets.destroy(vk); });
     if (!gpuAssets.upload(vk, probeImg, marbleImg, creditsImg)) {
         std::fprintf(stderr, "RnlGpuAssets upload failed\n");
         return 1;
     }
 
     rnl::RnlAccelerationStructures accel;
-    if (!accel.buildFromScene(vk, scene, &err)) {
+    auto accelGuard = makeScopeGuard([&]() { accel.destroy(vk); });
+    if (!accel.buildFromScene(vk, scene, &err, shaderDir)) {
         std::fprintf(stderr, "Acceleration structure build failed: %s\n", err.c_str());
         return 1;
     }
@@ -253,6 +281,7 @@ int main(int argc, char** argv) {
     uint32_t initH = (settings.tier == rnl::RenderTier::ReferenceParity) ? static_cast<uint32_t>(startView.refHeight) : settings.showcaseHeight;
 
     rnl::RnlRenderer renderer;
+    auto rendererGuard = makeScopeGuard([&]() { renderer.shutdown(vk); });
     if (!renderer.init(vk, scene, gpuAssets, accel, shaderDir, initW, initH, &err)) {
         std::fprintf(stderr, "Renderer init failed: %s\n", err.c_str());
         return 1;
@@ -275,30 +304,31 @@ int main(int argc, char** argv) {
         ecfg.constantQIndex = 24;
         ecfg.paperWhiteNits = 203.0f;
         ecfg.maxNits = exportMaxNits;
-        ecfg.exposureScale = settings.exposureScale;
+        // renderer.finalImage() already applies settings.exposureScale (and optional pflare glare/vignette) in extended linear HDR
+        ecfg.exposureScale = 1.0f;
 
         rnl::Av1Exporter exporter;
+        auto exporterGuard = makeScopeGuard([&]() { exporter.close(vk); });
         if (!exporter.open(vk, gpuAssets, shaderDir, ecfg, &err)) {
             std::fprintf(stderr, "Av1Exporter::open failed: %s\n", err.c_str());
-            renderer.shutdown(vk);
-            accel.destroy(vk);
-            gpuAssets.destroy(vk);
-            vk.shutdown();
             return 1;
         }
 
         rnl::RenderSettings es = settings;
         es.sampleBatch = (es.tier == rnl::RenderTier::ReferenceParity) ? std::max(1u, headlessSpp) : 1u;
+        es.preserveHdrExtended = true;
         es.pflareGamma = 1.0f; // Keep linear HDR extended range for BT.2020 PQ pack
+        es.animDtSec = 1.0f / float(ecfg.fps);
         if (es.tier != rnl::RenderTier::ReferenceParity && es.pflareHaFrac == 0.25f) {
             es.pflareHaFrac = 0.08f;
             es.pflareShoulder = 0.88f;
         }
         for (int k = 0; k < exportCount; ++k) {
             int fi = std::clamp(exportStart + k, 0, static_cast<int>(views.size()) - 1);
-            int pfi = std::max(0, fi - 1);
+            int pfi = (k == 0) ? fi : std::clamp(exportStart + k - 1, 0, static_cast<int>(views.size()) - 1);
             es.frameIndex = fi;
             es.temporalReset = (k == 0);
+            es.animTimeSec = float(k) / float(ecfg.fps);
             if (es.tier != rnl::RenderTier::ReferenceParity) {
                 renderer.dlss().beginFrame(static_cast<uint32_t>(k), false, false);
             } else {
@@ -312,27 +342,20 @@ int main(int argc, char** argv) {
             if (exportCount >= 30 && k >= exportCount - 15) {
                 credAlpha = std::min(1.0f, float(k - (exportCount - 15)) / 10.0f);
             }
-            if (!exporter.submitFrame(vk, renderer.linearHdrImage(), credAlpha, &err)) {
+            if (!exporter.submitFrame(vk, renderer.finalImage(), credAlpha, &err)) {
                 std::fprintf(stderr, "Av1Exporter::submitFrame(%d) failed: %s\n", k, err.c_str());
-                exporter.close(vk);
-                renderer.shutdown(vk);
-                accel.destroy(vk);
-                gpuAssets.destroy(vk);
-                vk.shutdown();
                 return 1;
             }
         }
+        exporterGuard.dismiss();
         if (!exporter.close(vk, &err)) {
             std::fprintf(stderr, "Av1Exporter::close failed: %s\n", err.c_str());
+            return 1;
         }
         std::printf("AV1 HDR10 Export OK: %s (%ux%u, frames=%u, bytes=%llu, valErrors=%u)\n",
             exportAv1Path.c_str(), ecfg.width, ecfg.height,
             exporter.encodedFrameCount(), static_cast<unsigned long long>(exporter.totalBitstreamBytes()),
             vk.validationErrorCount);
-        renderer.shutdown(vk);
-        accel.destroy(vk);
-        gpuAssets.destroy(vk);
-        vk.shutdown();
         return (vk.validationErrorCount == 0) ? 0 : 2;
     }
 
@@ -350,34 +373,29 @@ int main(int argc, char** argv) {
                 dumpRawPath.empty() ? nullptr : &rawHdr,
                 dumpFinalPath.empty() ? nullptr : &finalImg)) {
             std::fprintf(stderr, "Headless render failed (valErrors=%u)\n", vk.validationErrorCount);
-            renderer.shutdown(vk);
-            accel.destroy(vk);
-            gpuAssets.destroy(vk);
-            vk.shutdown();
             return 1;
         }
         auto st = renderer.lastTimingStats();
-        if (!dumpRawPath.empty()) saveImageRgbaFloat(dumpRawPath, int(renderer.targetWidth()), int(renderer.targetHeight()), rawHdr, true);
-        if (!dumpFinalPath.empty()) saveImageRgbaFloat(dumpFinalPath, int(renderer.targetWidth()), int(renderer.targetHeight()), finalImg, false);
+        if (!dumpRawPath.empty() && !saveImageRgbaFloat(dumpRawPath, int(renderer.targetWidth()), int(renderer.targetHeight()), rawHdr, true)) {
+            std::fprintf(stderr, "Failed to write --dump-raw output: %s\n", dumpRawPath.c_str());
+            return 1;
+        }
+        if (!dumpFinalPath.empty() && !saveImageRgbaFloat(dumpFinalPath, int(renderer.targetWidth()), int(renderer.targetHeight()), finalImg, false)) {
+            std::fprintf(stderr, "Failed to write --dump-final output: %s\n", dumpFinalPath.c_str());
+            return 1;
+        }
         std::printf("Headless OK (%ux%u, render=%ux%u, dlssRR=%d, ser=%d, restir=%d, rtMs=%.2f, dlssMs=%.2f, postMs=%.2f, totalMs=%.2f, valErrors=%u)\n",
             renderer.targetWidth(), renderer.targetHeight(), st.renderWidth, st.renderHeight,
             st.dlssRrUsed ? 1 : 0, settings.enableSer ? 1 : 0, settings.enableRestirDi ? 1 : 0,
             st.rtPassMs, st.dlssPassMs, st.postPassMs, st.totalGpuMs, vk.validationErrorCount);
-        renderer.shutdown(vk);
-        accel.destroy(vk);
-        gpuAssets.destroy(vk);
-        vk.shutdown();
         return (vk.validationErrorCount == 0) ? 0 : 2;
     }
 
     // Interactive Window + ImGui Loop
     rnl::HdrDisplayPass hdrDisplay;
+    auto hdrDisplayGuard = makeScopeGuard([&]() { hdrDisplay.shutdown(vk); });
     if (!hdrDisplay.init(vk, shaderDir, &err)) {
         std::fprintf(stderr, "HdrDisplayPass init failed: %s\n", err.c_str());
-        renderer.shutdown(vk);
-        accel.destroy(vk);
-        gpuAssets.destroy(vk);
-        vk.shutdown();
         return 1;
     }
     rnl::HdrDisplaySettings hdrCfg{};
@@ -398,7 +416,9 @@ int main(int argc, char** argv) {
     }, vk.instance);
 
     auto makeImGuiInitInfo = [&](VkPipelineRenderingCreateInfoKHR& dynInfo, VkFormat& colorFmt) {
-        colorFmt = vk.caps.dlssGLoaded ? VK_FORMAT_R8G8B8A8_UNORM : vk.swapchainFormat;
+        VkFormat baseFmt = (vk.swapchainFormat != VK_FORMAT_UNDEFINED) ? vk.swapchainFormat : VK_FORMAT_B8G8R8A8_UNORM;
+        bool initOffscreenUi = (startDlssG && vk.caps.dlssGLoaded) || hdrCfg.hdrEnabled;
+        colorFmt = initOffscreenUi ? VK_FORMAT_R8G8B8A8_UNORM : baseFmt;
         dynInfo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
         dynInfo.colorAttachmentCount = 1;
         dynInfo.pColorAttachmentFormats = &colorFmt;
@@ -457,7 +477,7 @@ int main(int argc, char** argv) {
                 imgHudless = ctx.createImage(w, h, swapFmt,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
                 imgUiOverlay = ctx.createImage(w, h, VK_FORMAT_R8G8B8A8_UNORM,
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
             }
             ctx.immediateSubmit([&](VkCommandBuffer cmd) {
                 rnl::AllocatedImage* imgs[] = {&imgSdrPost, &imgHudless, &imgUiOverlay};
@@ -506,6 +526,11 @@ int main(int argc, char** argv) {
     rebuildRenderDoneSems();
 
     uint32_t hdrToggles = 0;
+    uint64_t nextPresentId = 1;
+    uint64_t lastSubmittedPresentId = 0;
+    bool wantHdr = hdrCfg.hdrEnabled;
+    bool wantHdr10Pq = hdrCfg.useHdr10Pq;
+
     auto updateImGuiPipelineFormat = [&](VkFormat targetFmt) {
         if (targetFmt == activeImGuiFmt || targetFmt == VK_FORMAT_UNDEFINED) return;
         VkPipelineRenderingCreateInfoKHR newDyn{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
@@ -519,23 +544,30 @@ int main(int argc, char** argv) {
         activeImGuiFmt = targetFmt;
     };
 
-    auto recreateInteractiveSwapchain = [&](uint32_t w, uint32_t h) {
-        if (w == 0 || h == 0) return;
+    auto recreateInteractiveSwapchain = [&](uint32_t w, uint32_t h, bool useOffscreenUi) -> bool {
+        if (w == 0 || h == 0) return false;
         VkFormat prevFmt = vk.swapchainFormat;
-        if (vk.createOrRecreateSwapchain(w, h, hdrCfg.hdrEnabled, hdrCfg.useHdr10Pq)) {
-            hdrCfg.hdrEnabled = hdrCfg.hdrEnabled && vk.hdrSwapchainActive();
-            hdrCfg.useHdr10Pq = (vk.swapchainFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
-            if (vk.hdrSwapchainActive()) {
-                vk.applyHdrMetadata(hdrCfg.maxNits, hdrCfg.paperWhiteNits);
-            }
-            rebuildRenderDoneSems();
-            ImGui_ImplVulkan_SetMinImageCount(static_cast<uint32_t>(std::max<size_t>(2, vk.swapchainImages.size())));
-            if (vk.swapchainFormat != prevFmt) {
-                ++hdrToggles;
-            }
-            VkFormat wantGuiFmt = vk.caps.dlssGLoaded ? VK_FORMAT_R8G8B8A8_UNORM : vk.swapchainFormat;
-            updateImGuiPipelineFormat(wantGuiFmt);
+        if (!vk.createOrRecreateSwapchain(w, h, hdrCfg.hdrEnabled, hdrCfg.useHdr10Pq)) {
+            return false;
         }
+        lastSubmittedPresentId = 0;
+        hdrCfg.hdrEnabled = hdrCfg.hdrEnabled && vk.hdrSwapchainActive();
+        hdrCfg.useHdr10Pq = (vk.swapchainFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        wantHdr = hdrCfg.hdrEnabled;
+        if (!vk.caps.dlssGLoaded) {
+            wantHdr10Pq = hdrCfg.useHdr10Pq;
+        }
+        if (vk.hdrSwapchainActive()) {
+            vk.applyHdrMetadata(hdrCfg.maxNits, hdrCfg.paperWhiteNits);
+        }
+        rebuildRenderDoneSems();
+        ImGui_ImplVulkan_SetMinImageCount(static_cast<uint32_t>(std::max<size_t>(2, vk.swapchainImages.size())));
+        if (vk.swapchainFormat != prevFmt) {
+            ++hdrToggles;
+        }
+        VkFormat wantGuiFmt = useOffscreenUi ? VK_FORMAT_R8G8B8A8_UNORM : vk.swapchainFormat;
+        updateImGuiPipelineFormat(wantGuiFmt);
+        return true;
     };
 
     struct FreeCamState {
@@ -587,35 +619,33 @@ int main(int argc, char** argv) {
     bool prevFsKeyDown = false;
     bool prevHideUiKeyDown = false;
     bool prevHdrKeyDown = false;
-    bool wantHdr = hdrCfg.hdrEnabled;
-    bool wantHdr10Pq = hdrCfg.useHdr10Pq;
     bool syncOsHdr = cliSyncOsHdr;
     bool hdrMetadataDirty = false;
-    bool needSwapchainRecreate = false;
+    bool needSwapchainRecreate = (vk.swapchain == VK_NULL_HANDLE);
     bool enablePresentPacing = vk.caps.hasPresentWait2;
     bool enablePresentMetering = vk.caps.hasPresentMetering;
     bool prevDeepDvcWanted = false;
     bool lastDlssGActive = false;
     bool lastDeepDvcActive = false;
     uint32_t frameCounter = 0;
-    uint64_t nextPresentId = 1;
-    uint64_t lastSubmittedPresentId = 0;
+    uint32_t slFrameId = 0;
     double lastWallTimeSec = glfwGetTime();
     int prevFrameIndex = settings.frameIndex;
+    bool prevFreeCamActive = false;
+    bool cameraResetRequested = false;
     rnl::RenderTier prevTier = settings.tier;
-    rnl::RnlView prevLiveView = views[static_cast<size_t>(std::max(0, settings.frameIndex - 1))];
+    rnl::RnlView prevLiveView = views[static_cast<size_t>(settings.frameIndex)];
 
     while (!glfwWindowShouldClose(vk.window) && (smokeFrames == 0 || frameCounter < static_cast<uint32_t>(smokeFrames))) {
         double nowTime = glfwGetTime();
         float frameDt = static_cast<float>(std::clamp(nowTime - lastWallTimeSec, 1.0 / 240.0, 0.1));
         lastWallTimeSec = nowTime;
         settings.animDtSec = frameDt;
-        if (settings.tier == rnl::RenderTier::Tier4Ultra && (settings.enablePhysicsOrbit || settings.pedestalDisp > 1e-4f || settings.fogDensity > 1e-4f)) {
-            settings.animTimeSec += frameDt;
-        }
 
         glfwPollEvents();
         if (glfwGetKey(vk.window, GLFW_KEY_ESCAPE) == GLFW_PRESS) break;
+
+        const bool kbdCaptured = !hideUi && ImGui::GetIO().WantCaptureKeyboard;
 
         bool altDown = (glfwGetKey(vk.window, GLFW_KEY_LEFT_ALT) == GLFW_PRESS) ||
                        (glfwGetKey(vk.window, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS);
@@ -627,11 +657,14 @@ int main(int argc, char** argv) {
         prevFsKeyDown = fsKeyDown;
 
         if (pendingFullscreen != vk.isFullscreen()) {
-            vk.setFullscreen(pendingFullscreen);
-            needSwapchainRecreate = true;
+            if (vk.setFullscreen(pendingFullscreen)) {
+                needSwapchainRecreate = true;
+            } else {
+                pendingFullscreen = vk.isFullscreen();
+            }
         }
 
-        bool hideUiKeyDown = (glfwGetKey(vk.window, GLFW_KEY_H) == GLFW_PRESS);
+        bool hideUiKeyDown = !kbdCaptured && (glfwGetKey(vk.window, GLFW_KEY_H) == GLFW_PRESS);
         if (hideUiKeyDown && !prevHideUiKeyDown) {
             hideUi = !hideUi;
         }
@@ -642,6 +675,32 @@ int main(int argc, char** argv) {
             wantHdr = !hdrCfg.hdrEnabled;
         }
         prevHdrKeyDown = hdrKeyDown;
+
+        if (!kbdCaptured) {
+            if (glfwGetKey(vk.window, GLFW_KEY_1) == GLFW_PRESS) {
+                settings.tier = rnl::RenderTier::ReferenceParity;
+                settings.pflareHaFrac = 0.25f;
+                settings.pflareShoulder = 0.75f;
+            }
+            if (glfwGetKey(vk.window, GLFW_KEY_2) == GLFW_PRESS) {
+                settings.tier = rnl::RenderTier::Showcase;
+                settings.pflareHaFrac = 0.08f;
+                settings.pflareShoulder = 0.88f;
+                settings.splitWipeX = 0.0f;
+            }
+            if (glfwGetKey(vk.window, GLFW_KEY_3) == GLFW_PRESS) {
+                settings.tier = rnl::RenderTier::Tier3Neural;
+                settings.pflareHaFrac = 0.08f;
+                settings.pflareShoulder = 0.88f;
+                settings.splitWipeX = 0.0f;
+            }
+            if (glfwGetKey(vk.window, GLFW_KEY_4) == GLFW_PRESS) {
+                settings.tier = rnl::RenderTier::Tier4Ultra;
+                settings.pflareHaFrac = 0.08f;
+                settings.pflareShoulder = 0.88f;
+                settings.splitWipeX = 0.0f;
+            }
+        }
 
         if (testHdrToggle) {
             if (frameCounter == 3) {
@@ -667,10 +726,12 @@ int main(int argc, char** argv) {
             postUi.destroy(vk);
             renderer.dlss().freeDlssGResources();
             if (!wantDlssG) renderer.dlss().freeDeepDVCResources();
-            vk.setDlssGFeatureLoaded(wantDlssG);
+            if (!vk.setDlssGFeatureLoaded(wantDlssG) || vk.caps.dlssGLoaded != wantDlssG) {
+                settings.enableDlssG = vk.caps.dlssGLoaded;
+            }
             renderer.dlss().resetReflexCache();
             hdrCfg.hdrEnabled = wantHdr;
-            hdrCfg.useHdr10Pq = effHdr10Pq;
+            hdrCfg.useHdr10Pq = vk.caps.dlssGLoaded ? true : wantHdr10Pq;
             needSwapchainRecreate = true;
         }
 
@@ -699,11 +760,21 @@ int main(int argc, char** argv) {
             glfwWaitEvents();
             continue;
         }
-        if (needSwapchainRecreate ||
+        // Route BOTH DLSS-G and HDR (scRGB/HDR10 PQ) through offscreen R8G8B8A8 UI + linear-nits composite
+        // to avoid non-linear PQ blending halos (H10) and honor live paperWhiteNits slider (M1).
+        const bool wantOffscreenUi = (wantDlssG && vk.caps.dlssGLoaded) || hdrCfg.hdrEnabled;
+        if (needSwapchainRecreate || vk.swapchain == VK_NULL_HANDLE ||
             static_cast<uint32_t>(fbW) != vk.swapchainExtent.width ||
             static_cast<uint32_t>(fbH) != vk.swapchainExtent.height) {
-            recreateInteractiveSwapchain(static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
+            if (!recreateInteractiveSwapchain(static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH), wantOffscreenUi)) {
+                needSwapchainRecreate = true;
+                continue;
+            }
             needSwapchainRecreate = false;
+        }
+        if (vk.swapchain == VK_NULL_HANDLE) {
+            needSwapchainRecreate = true;
+            continue;
         }
 
         const bool wantDeepDvc = !hdrCfg.hdrEnabled &&
@@ -716,123 +787,14 @@ int main(int argc, char** argv) {
         }
         prevDeepDvcWanted = wantDeepDvc;
 
+        const bool effOffscreenUi = (wantDlssG && vk.caps.dlssGLoaded) || hdrCfg.hdrEnabled;
         postUi.ensure(vk, vk.swapchainExtent.width, vk.swapchainExtent.height, vk.swapchainFormat,
-            wantDeepDvc, wantDlssG && vk.caps.dlssGLoaded);
-        updateImGuiPipelineFormat(vk.caps.dlssGLoaded ? VK_FORMAT_R8G8B8A8_UNORM : vk.swapchainFormat);
+            wantDeepDvc, effOffscreenUi);
+        const bool useOffscreenUiPath = effOffscreenUi && postUi.imgHudless.image && postUi.imgUiOverlay.image;
+        const bool useDlssGPath = wantDlssG && vk.caps.dlssGLoaded && useOffscreenUiPath;
+        updateImGuiPipelineFormat(useOffscreenUiPath ? VK_FORMAT_R8G8B8A8_UNORM : vk.swapchainFormat);
 
-        renderer.dlss().beginFrame(frameCounter, settings.enableReflex && (settings.tier != rnl::RenderTier::ReferenceParity || wantDlssG), true);
-        if (glfwGetKey(vk.window, GLFW_KEY_1) == GLFW_PRESS) {
-            settings.tier = rnl::RenderTier::ReferenceParity;
-            settings.pflareHaFrac = 0.25f;
-            settings.pflareShoulder = 0.75f;
-        }
-        if (glfwGetKey(vk.window, GLFW_KEY_2) == GLFW_PRESS) {
-            settings.tier = rnl::RenderTier::Showcase;
-            settings.pflareHaFrac = 0.08f;
-            settings.pflareShoulder = 0.88f;
-            settings.splitWipeX = 0.0f;
-        }
-        if (glfwGetKey(vk.window, GLFW_KEY_3) == GLFW_PRESS) {
-            settings.tier = rnl::RenderTier::Tier3Neural;
-            settings.pflareHaFrac = 0.08f;
-            settings.pflareShoulder = 0.88f;
-            settings.splitWipeX = 0.0f;
-        }
-        if (glfwGetKey(vk.window, GLFW_KEY_4) == GLFW_PRESS) {
-            settings.tier = rnl::RenderTier::Tier4Ultra;
-            settings.pflareHaFrac = 0.08f;
-            settings.pflareShoulder = 0.88f;
-            settings.splitWipeX = 0.0f;
-        }
-        if (glfwGetKey(vk.window, GLFW_KEY_R) == GLFW_PRESS && !ImGui::GetIO().WantCaptureKeyboard) {
-            freeCam.active = false;
-            renderer.resetAccumulation();
-        }
-
-        // Interactive Free-Cam: Right-Click Drag look + WASD/QE movement
-        {
-            const ImGuiIO& igIo = ImGui::GetIO();
-            double mx = 0.0, my = 0.0;
-            glfwGetCursorPos(vk.window, &mx, &my);
-            bool rmbDown = glfwGetMouseButton(vk.window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
-            bool moveKeys = !igIo.WantCaptureKeyboard && (
-                glfwGetKey(vk.window, GLFW_KEY_W) == GLFW_PRESS ||
-                glfwGetKey(vk.window, GLFW_KEY_S) == GLFW_PRESS ||
-                glfwGetKey(vk.window, GLFW_KEY_A) == GLFW_PRESS ||
-                glfwGetKey(vk.window, GLFW_KEY_D) == GLFW_PRESS ||
-                glfwGetKey(vk.window, GLFW_KEY_Q) == GLFW_PRESS ||
-                glfwGetKey(vk.window, GLFW_KEY_E) == GLFW_PRESS);
-            if ((rmbDown && !igIo.WantCaptureMouse) || moveKeys) {
-                if (!freeCam.active) {
-                    freeCam.syncFromView(views[static_cast<size_t>(settings.frameIndex)]);
-                    freeCam.lastMouseX = mx;
-                    freeCam.lastMouseY = my;
-                }
-            }
-            if (rmbDown && !igIo.WantCaptureMouse) {
-                if (freeCam.dragging) {
-                    double dx = mx - freeCam.lastMouseX;
-                    double dy = my - freeCam.lastMouseY;
-                    freeCam.yaw -= static_cast<float>(dx) * 0.0035f;
-                    freeCam.pitch = std::clamp(freeCam.pitch - static_cast<float>(dy) * 0.0035f, -1.45f, 1.45f);
-                }
-                freeCam.dragging = true;
-            } else {
-                freeCam.dragging = false;
-            }
-            freeCam.lastMouseX = mx;
-            freeCam.lastMouseY = my;
-
-            if (freeCam.active && moveKeys) {
-                float cp = std::cos(freeCam.pitch);
-                rnl::Vec3 fwd = rnl::normalize(rnl::Vec3{std::sin(freeCam.yaw) * cp, std::sin(freeCam.pitch), std::cos(freeCam.yaw) * cp});
-                rnl::Vec3 worldUp{0.0, 1.0, 0.0};
-                if (std::abs(fwd.y) > 0.98) worldUp = rnl::Vec3{0.0, 0.0, 1.0};
-                rnl::Vec3 right = rnl::normalize(rnl::cross(fwd, worldUp));
-                double step = double(freeCam.speed * frameDt);
-                if (glfwGetKey(vk.window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) step *= 2.5;
-                if (glfwGetKey(vk.window, GLFW_KEY_W) == GLFW_PRESS) freeCam.pos = freeCam.pos + fwd * step;
-                if (glfwGetKey(vk.window, GLFW_KEY_S) == GLFW_PRESS) freeCam.pos = freeCam.pos - fwd * step;
-                if (glfwGetKey(vk.window, GLFW_KEY_D) == GLFW_PRESS) freeCam.pos = freeCam.pos + right * step;
-                if (glfwGetKey(vk.window, GLFW_KEY_A) == GLFW_PRESS) freeCam.pos = freeCam.pos - right * step;
-                if (glfwGetKey(vk.window, GLFW_KEY_E) == GLFW_PRESS) freeCam.pos.y += step;
-                if (glfwGetKey(vk.window, GLFW_KEY_Q) == GLFW_PRESS) freeCam.pos.y -= step;
-            }
-        }
-
-        if (playingAnim) {
-            settings.frameIndex = (settings.frameIndex + 1) % static_cast<int>(views.size());
-        }
-
-        const rnl::RnlView curVw = freeCam.active ? freeCam.toView() : views[static_cast<size_t>(settings.frameIndex)];
-        const rnl::RnlView prevVw = freeCam.active ? prevLiveView : views[static_cast<size_t>(std::max(0, settings.frameIndex - 1))];
-        prevLiveView = curVw;
-
-        uint32_t desiredW = (settings.tier == rnl::RenderTier::ReferenceParity) ? static_cast<uint32_t>(curVw.refWidth) : settings.showcaseWidth;
-        uint32_t desiredH = (settings.tier == rnl::RenderTier::ReferenceParity) ? static_cast<uint32_t>(curVw.refHeight) : settings.showcaseHeight;
-        if (desiredW != renderer.targetWidth() || desiredH != renderer.targetHeight()) {
-            renderer.resizeTargets(vk, desiredW, desiredH);
-        }
-        renderer.prepareShowcase(vk, settings);
-        if (settings.frameIndex != prevFrameIndex || settings.tier != prevTier) {
-            if (settings.tier == rnl::RenderTier::ReferenceParity || settings.tier != prevTier) {
-                renderer.resetAccumulation();
-                settings.temporalReset = (settings.tier != prevTier);
-            } else {
-                settings.temporalReset = false;
-            }
-            prevFrameIndex = settings.frameIndex;
-            prevTier = settings.tier;
-        } else {
-            settings.temporalReset = false;
-        }
-        renderer.dlss().markSimulationEnd();
-
-        // Interactive pipeline always produces linear extended HDR; HdrDisplayPass applies SDR/scRGB/HDR10 display mapping
-        settings.preserveHdrExtended = true;
-        settings.pflareGamma = 1.0f;
-        hdrCfg.sdrShoulder = settings.enablePflare ? settings.pflareShoulder : 0.0f;
-
+        // Acquire swapchain image BEFORE advancing simulation / calling Streamline beginFrame (H12)
         uint32_t fi = frameCounter % kFramesInFlight;
         if (!vk.caps.dlssGLoaded && enablePresentPacing && vk.swapchainPresentWait2Active && lastSubmittedPresentId > 0) {
             vk.waitForPresent2(lastSubmittedPresentId, 50000000ULL);
@@ -851,6 +813,120 @@ int main(int argc, char** argv) {
             break;
         }
 
+        if (settings.tier == rnl::RenderTier::Tier4Ultra && (settings.enablePhysicsOrbit || settings.pedestalDisp > 1e-4f || settings.fogDensity > 1e-4f)) {
+            settings.animTimeSec += frameDt;
+        }
+
+        const bool wantReflex = (settings.enableReflex || useDlssGPath) && (settings.tier != rnl::RenderTier::ReferenceParity || useDlssGPath);
+        renderer.dlss().beginFrame(slFrameId++, wantReflex, true);
+        if (glfwGetKey(vk.window, GLFW_KEY_R) == GLFW_PRESS && !kbdCaptured) {
+            if (freeCam.active) cameraResetRequested = true;
+            freeCam.active = false;
+            renderer.resetAccumulation();
+        }
+
+        // Interactive Free-Cam: Right-Click Drag look + WASD/QE movement (never blocked when hideUi is true)
+        bool freeCamMoved = false;
+        {
+            const ImGuiIO& igIo = ImGui::GetIO();
+            const bool mouseCaptured = !hideUi && igIo.WantCaptureMouse;
+            double mx = 0.0, my = 0.0;
+            glfwGetCursorPos(vk.window, &mx, &my);
+            bool rmbDown = glfwGetMouseButton(vk.window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+            bool moveKeys = !kbdCaptured && (
+                glfwGetKey(vk.window, GLFW_KEY_W) == GLFW_PRESS ||
+                glfwGetKey(vk.window, GLFW_KEY_S) == GLFW_PRESS ||
+                glfwGetKey(vk.window, GLFW_KEY_A) == GLFW_PRESS ||
+                glfwGetKey(vk.window, GLFW_KEY_D) == GLFW_PRESS ||
+                glfwGetKey(vk.window, GLFW_KEY_Q) == GLFW_PRESS ||
+                glfwGetKey(vk.window, GLFW_KEY_E) == GLFW_PRESS);
+            if ((rmbDown && !mouseCaptured) || moveKeys) {
+                if (!freeCam.active) {
+                    freeCam.syncFromView(views[static_cast<size_t>(settings.frameIndex)]);
+                    freeCam.lastMouseX = mx;
+                    freeCam.lastMouseY = my;
+                }
+            }
+            if (rmbDown && !mouseCaptured) {
+                if (freeCam.dragging) {
+                    double dx = mx - freeCam.lastMouseX;
+                    double dy = my - freeCam.lastMouseY;
+                    if (std::abs(dx) > 1e-6 || std::abs(dy) > 1e-6) {
+                        freeCam.yaw -= static_cast<float>(dx) * 0.0035f;
+                        freeCam.pitch = std::clamp(freeCam.pitch - static_cast<float>(dy) * 0.0035f, -1.45f, 1.45f);
+                        freeCamMoved = true;
+                    }
+                }
+                freeCam.dragging = true;
+            } else {
+                freeCam.dragging = false;
+            }
+            freeCam.lastMouseX = mx;
+            freeCam.lastMouseY = my;
+
+            if (freeCam.active && moveKeys) {
+                float cp = std::cos(freeCam.pitch);
+                rnl::Vec3 fwd = rnl::normalize(rnl::Vec3{std::sin(freeCam.yaw) * cp, std::sin(freeCam.pitch), std::cos(freeCam.yaw) * cp});
+                rnl::Vec3 worldUp{0.0, 1.0, 0.0};
+                if (std::abs(fwd.y) > 0.98) worldUp = rnl::Vec3{0.0, 0.0, 1.0};
+                rnl::Vec3 right = rnl::normalize(rnl::cross(fwd, worldUp));
+                double step = double(freeCam.speed * frameDt);
+                if (glfwGetKey(vk.window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) step *= 2.5;
+                if (glfwGetKey(vk.window, GLFW_KEY_W) == GLFW_PRESS) { freeCam.pos = freeCam.pos + fwd * step; freeCamMoved = true; }
+                if (glfwGetKey(vk.window, GLFW_KEY_S) == GLFW_PRESS) { freeCam.pos = freeCam.pos - fwd * step; freeCamMoved = true; }
+                if (glfwGetKey(vk.window, GLFW_KEY_D) == GLFW_PRESS) { freeCam.pos = freeCam.pos + right * step; freeCamMoved = true; }
+                if (glfwGetKey(vk.window, GLFW_KEY_A) == GLFW_PRESS) { freeCam.pos = freeCam.pos - right * step; freeCamMoved = true; }
+                if (glfwGetKey(vk.window, GLFW_KEY_E) == GLFW_PRESS) { freeCam.pos.y += step; freeCamMoved = true; }
+                if (glfwGetKey(vk.window, GLFW_KEY_Q) == GLFW_PRESS) { freeCam.pos.y -= step; freeCamMoved = true; }
+            }
+        }
+        if (freeCamMoved && settings.tier == rnl::RenderTier::ReferenceParity) {
+            renderer.resetAccumulation();
+        }
+
+        if (playingAnim && !freeCam.active) {
+            settings.frameIndex = (settings.frameIndex + 1) % static_cast<int>(views.size());
+        }
+
+        const rnl::RnlView curVw = freeCam.active ? freeCam.toView() : views[static_cast<size_t>(settings.frameIndex)];
+        // Always derive prevVw from the actual previously rendered frame so stationary cameras yield zero MVs
+        const rnl::RnlView prevVw = (frameCounter == 0u) ? curVw : prevLiveView;
+        prevLiveView = curVw;
+
+        uint32_t desiredW = (settings.tier == rnl::RenderTier::ReferenceParity) ? static_cast<uint32_t>(curVw.refWidth) : settings.showcaseWidth;
+        uint32_t desiredH = (settings.tier == rnl::RenderTier::ReferenceParity) ? static_cast<uint32_t>(curVw.refHeight) : settings.showcaseHeight;
+        if (desiredW != renderer.targetWidth() || desiredH != renderer.targetHeight()) {
+            renderer.resizeTargets(vk, desiredW, desiredH);
+        }
+        renderer.prepareShowcase(vk, settings);
+
+        const bool tierChanged = (settings.tier != prevTier);
+        const bool camModeChanged = (freeCam.active != prevFreeCamActive) || cameraResetRequested;
+        const int frameDelta = settings.frameIndex - prevFrameIndex;
+        const bool frameDiscontinuous = (!freeCam.active && std::abs(frameDelta) > 1);
+        cameraResetRequested = false;
+
+        if (tierChanged || camModeChanged || frameDiscontinuous || frameCounter == 0u) {
+            renderer.resetAccumulation();
+            settings.temporalReset = true;
+        } else if (settings.frameIndex != prevFrameIndex) {
+            if (settings.tier == rnl::RenderTier::ReferenceParity) {
+                renderer.resetAccumulation();
+            }
+            settings.temporalReset = false;
+        } else {
+            settings.temporalReset = false;
+        }
+        prevFrameIndex = settings.frameIndex;
+        prevFreeCamActive = freeCam.active;
+        prevTier = settings.tier;
+        renderer.dlss().markSimulationEnd();
+
+        // Interactive pipeline always produces linear extended HDR; HdrDisplayPass applies SDR/scRGB/HDR10 display mapping
+        settings.preserveHdrExtended = true;
+        settings.pflareGamma = 1.0f;
+        hdrCfg.sdrShoulder = settings.enablePflare ? settings.pflareShoulder : 0.0f;
+
         vkResetFences(vk.device, 1, &inFlightFences[fi]);
         VkCommandBuffer cmd = frameCmds[fi];
         vkResetCommandBuffer(cmd, 0);
@@ -858,7 +934,7 @@ int main(int argc, char** argv) {
         cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(cmd, &cbbi);
 
-        renderer.renderToImages(cmd, scene, curVw, prevVw, optrad, settings);
+        renderer.renderToImages(cmd, scene, curVw, prevVw, optrad, settings, fi);
 
         // Render aspect-fitted display pass (SDR / DeepDVC / scRGB-16F / HDR10 PQ) + optional HUDless/UI separation for DLSS-G
         VkImage swpImg = vk.swapchainImages[imgIdx];
@@ -878,7 +954,7 @@ int main(int argc, char** argv) {
             bars[0].subresourceRange = rng;
 
             bars[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            bars[1].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            bars[1].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
             bars[1].srcAccessMask = 0;
             bars[1].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
             bars[1].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -895,7 +971,6 @@ int main(int argc, char** argv) {
             vkCmdPipelineBarrier2(cmd, &di);
         }
 
-        const bool useDlssGPath = vk.caps.dlssGLoaded && wantDlssG && postUi.imgHudless.image && postUi.imgUiOverlay.image;
         bool deepDvcEvaluated = false;
 
         if (wantDeepDvc && postUi.imgSdrPost.image) {
@@ -910,7 +985,7 @@ int main(int argc, char** argv) {
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 
-            VkImage dstCopyImg = useDlssGPath ? postUi.imgHudless.image : swpImg;
+            VkImage dstCopyImg = useOffscreenUiPath ? postUi.imgHudless.image : swpImg;
             VkImageBlit blit{};
             blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             blit.srcOffsets[1] = {int32_t(vk.swapchainExtent.width), int32_t(vk.swapchainExtent.height), 1};
@@ -921,7 +996,7 @@ int main(int argc, char** argv) {
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        } else if (useDlssGPath) {
+        } else if (useOffscreenUiPath) {
             hdrDisplay.draw(vk, cmd, renderer.finalImage(), postUi.imgHudless.view, vk.swapchainFormat, vk.swapchainExtent, hdrCfg);
             rnl::VkContext::cmdTransitionGeneral(cmd, postUi.imgHudless.image, VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -954,6 +1029,7 @@ int main(int argc, char** argv) {
                 ImGui::SameLine();
                 if (ImGui::Button("Reset Camera (R)")) {
                     freeCam.active = false;
+                    cameraResetRequested = true;
                     renderer.resetAccumulation();
                 }
             }
@@ -978,8 +1054,9 @@ int main(int argc, char** argv) {
                             hdrMetadataDirty = true;
                         }
                         needSwapchainRecreate = true;
-                    } else if (!syncOsHdr && !wantHdr) {
-                        vk.setWindowsHdrEnabled(false);
+                    } else {
+                        vk.restoreInitialWindowsHdr();
+                        needSwapchainRecreate = true;
                     }
                 }
             }
@@ -1060,7 +1137,14 @@ int main(int argc, char** argv) {
             ImGui::Checkbox("ReSTIR Env-DI", &settings.enableRestirDi);
             ImGui::Checkbox("Guarded Virtual MVs", &settings.enableVirtualMv);
             ImGui::Checkbox("DLSS Ray Reconstruction", &settings.enableDlssRr);
-            ImGui::Checkbox("NVIDIA Reflex Low Latency", &settings.enableReflex);
+            if (useDlssGPath) {
+                ImGui::BeginDisabled();
+                bool forcedReflex = true;
+                ImGui::Checkbox("NVIDIA Reflex Low Latency (required for DLSS-G)", &forcedReflex);
+                ImGui::EndDisabled();
+            } else {
+                ImGui::Checkbox("NVIDIA Reflex Low Latency", &settings.enableReflex);
+            }
             if (renderer.dlss().hasDlssG()) {
                 ImGui::Checkbox("DLSS 4 Multi-Frame Gen (MFG)", &settings.enableDlssG);
                 if (settings.enableDlssG) {
@@ -1144,7 +1228,7 @@ int main(int argc, char** argv) {
         ImGui::End();
 
         ImGui::Render();
-        if (useDlssGPath) {
+        if (useOffscreenUiPath) {
             rnl::VkContext::cmdTransitionGeneral(cmd, postUi.imgUiOverlay.image, VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
@@ -1192,7 +1276,7 @@ int main(int argc, char** argv) {
             ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
             vkCmdEndRendering(cmd);
         }
-        } else if (useDlssGPath) {
+        } else if (useOffscreenUiPath) {
             // Clear UI overlay cleanly to {0,0,0,0} when UI hidden and composite HUD-less -> swapchain
             rnl::VkContext::cmdTransitionGeneral(cmd, postUi.imgUiOverlay.image, VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT,
@@ -1209,10 +1293,12 @@ int main(int argc, char** argv) {
 
         if (useDlssGPath) {
             lastDlssGActive = true;
-            const rnl::AllocatedImage& gDepthImg =
-                (settings.tier == rnl::RenderTier::Tier4Ultra && renderer.ndcDepthImage().image)
+            // All Showcase Tiers (2, 3, 4) now write inverted-Z NDC depth into ndcDepthImage() (H7)
+            const rnl::AllocatedImage& gDepthImg = renderer.ndcDepthImage().image
                 ? renderer.ndcDepthImage()
                 : renderer.linearDepthImage();
+            // Avoid DLSS-G blending 8-bit sRGB UI over 10-bit PQ BT.2020 HUDless on generated frames (H10)
+            const bool uiRecompMatch = !hdrCfg.useHdr10Pq;
             rnl::DlssGConfig dg{};
             dg.enable = true;
             dg.numFramesToGen = settings.dlssGFrames;
@@ -1225,13 +1311,14 @@ int main(int argc, char** argv) {
             dg.mvecFmt = static_cast<uint32_t>(renderer.motionVectorImage().format);
             dg.depthFmt = static_cast<uint32_t>(gDepthImg.format);
             dg.hudLessFmt = static_cast<uint32_t>(postUi.imgHudless.format);
-            dg.uiFmt = static_cast<uint32_t>(postUi.imgUiOverlay.format);
-            dg.enableUiRecomp = true;
+            dg.uiFmt = uiRecompMatch ? static_cast<uint32_t>(postUi.imgUiOverlay.format) : 0u;
+            dg.enableUiRecomp = uiRecompMatch;
             renderer.dlss().updateDlssG(dg);
             renderer.dlss().tagDlssGBuffers(
                 cmd, renderer.renderWidth(), renderer.renderHeight(),
                 vk.swapchainExtent.width, vk.swapchainExtent.height,
-                renderer.motionVectorImage(), gDepthImg, postUi.imgHudless, &postUi.imgUiOverlay);
+                renderer.motionVectorImage(), gDepthImg, postUi.imgHudless,
+                uiRecompMatch ? &postUi.imgUiOverlay : nullptr);
         } else if (vk.caps.dlssGLoaded) {
             lastDlssGActive = false;
             rnl::DlssGConfig dg{};
@@ -1262,7 +1349,7 @@ int main(int argc, char** argv) {
 
         VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         waitInfo.semaphore = imgAvailSems[fi];
-        waitInfo.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        waitInfo.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         VkSemaphoreSubmitInfo sigInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         sigInfo.semaphore = renderDoneSems[imgIdx];
         sigInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1332,10 +1419,17 @@ int main(int argc, char** argv) {
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
 
+    const uint32_t finalValErrors = vk.validationErrorCount;
+    hdrDisplayGuard.dismiss();
+    rendererGuard.dismiss();
+    accelGuard.dismiss();
+    assetsGuard.dismiss();
+    vkGuard.dismiss();
+
     hdrDisplay.shutdown(vk);
     renderer.shutdown(vk);
     accel.destroy(vk);
     gpuAssets.destroy(vk);
     vk.shutdown();
-    return 0;
+    return (finalValErrors == 0) ? 0 : 2;
 }

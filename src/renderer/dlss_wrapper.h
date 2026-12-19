@@ -44,6 +44,7 @@ struct DlssGConfig {
     uint32_t hudLessFmt = 0;
     uint32_t uiFmt = 0;
     bool enableUiRecomp = true;
+    bool operator==(const DlssGConfig&) const = default;
 };
 
 struct ReflexTelemetry {
@@ -160,6 +161,10 @@ private:
     sl::FrameToken* currentToken_ = nullptr;
     uint32_t lastReflexMode_ = 0xFFFFFFFFu;
     uint32_t viewportId_ = 0;
+
+    bool hasCachedDlssGCfg_ = false;
+    DlssGConfig cachedDlssGCfg_{};
+    bool cachedDlssGResult_ = false;
 
     mutable uint32_t cachedOutW_ = 0;
     mutable uint32_t cachedOutH_ = 0;

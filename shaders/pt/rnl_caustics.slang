@@ -140,11 +140,16 @@ float3 sampleProbeDirection(inout uint seed, out float pdf)
     float2 uv = float2((float(px) + jit.x) / float(pw), (float(py) + jit.y) / float(ph));
     bool ok;
     float3 d = probeUvTopDownToDir(uv, ok);
+    if (!ok)
+    {
+        float2 centerUv = float2((float(px) + 0.5f) / float(pw), (float(py) + 0.5f) / float(ph));
+        d = probeUvTopDownToDir(centerUv, ok);
+    }
     pdf = max(1e-7f, gProbeAlias[chosen].pdf);
     return d;
 }
 
-void splatCausticAtomic(float3 worldPos, float3 rgbEnergy)
+void splatCausticAtomic(float3 worldPos, float3 xyzEnergy, inout uint seed)
 {
     // Pedestal top plate spans [-4.0, 4.0] in XZ
     float2 uv = (worldPos.xz + 4.0f) / 8.0f;
@@ -154,7 +159,7 @@ void splatCausticAtomic(float3 worldPos, float3 rgbEnergy)
     int2 basePx = int2(floor(fPx));
     float2 frac = fPx - float2(basePx);
 
-    // 2x2 bilinear footprint in fixed point (* 2048.0f)
+    // 2x2 bilinear footprint in fixed point (* 2048.0f) with unbiased stochastic rounding
     float w[4] = {
         (1.0f - frac.x) * (1.0f - frac.y),
         frac.x * (1.0f - frac.y),
@@ -169,8 +174,9 @@ void splatCausticAtomic(float3 worldPos, float3 rgbEnergy)
     {
         int2 px = basePx + offs[i];
         if (px.x < 0 || px.y < 0 || px.x >= int(pc.mapSize) || px.y >= int(pc.mapSize)) continue;
-        float3 scaled = max(float3(0.0f, 0.0f, 0.0f), rgbEnergy * w[i] * kFixedScale);
-        uint3 q = uint3(min(scaled, float3(65535.0f, 65535.0f, 65535.0f)));
+        float3 scaled = max(float3(0.0f, 0.0f, 0.0f), xyzEnergy * w[i] * kFixedScale);
+        float3 dith = float3(rand01(seed), rand01(seed), rand01(seed));
+        uint3 q = uint3(min(scaled + dith, float3(65535.0f, 65535.0f, 65535.0f)));
         uint baseIdx = (uint(px.y) * pc.mapSize + uint(px.x)) * 3u;
         if (q.r > 0u) InterlockedAdd(gCausticAtomic[baseIdx + 0u], q.r);
         if (q.g > 0u) InterlockedAdd(gCausticAtomic[baseIdx + 1u], q.g);
@@ -227,10 +233,11 @@ void rgCaustics()
     if (envMono <= 1e-6f) return;
 
     // Physical irradiance flux divided by texel area (8.0 / mapSize)^2 & photon count per crystal
+    // Note: causticIntensity is applied once at read time in path-tracer shading (never squared here).
     float diskArea = kPi * (targetSph.radius * 1.03f) * (targetSph.radius * 1.03f);
     float photonsPerCrystal = float(pc.photonWidth * pc.photonHeight) / float(dielecCount);
     float texelArea = (8.0f / float(pc.mapSize)) * (8.0f / float(pc.mapSize));
-    float photonFlux = envMono * (diskArea / (max(1e-7f, pdfL) * photonsPerCrystal * texelArea)) * pc.causticBoost;
+    float photonFlux = envMono * (diskArea / (max(1e-7f, pdfL) * photonsPerCrystal * texelArea));
 
     int insideMat = -1;
     int insideSph = -1;
@@ -273,11 +280,13 @@ void rgCaustics()
         }
 
         if (!hit.hit || hit.isBoxEnv) break;
+        // Prevent double-counting when a front crystal occludes a rear crystal's emission disk
+        if (bounce == 0u && hit.sphereIdx != int(chosenDielec)) break;
 
         GpuMaterial mat = gMaterials[hit.materialId];
         if (mat.type == MAT_DIELECTRIC)
         {
-            bool entering = (insideSph != hit.sphereIdx) && (dot(curRd, hit.geomNormal) < 0.0f);
+            bool entering = (hit.sphereIdx >= 0) ? (insideSph != hit.sphereIdx) : (dot(curRd, hit.geomNormal) < 0.0f);
             float3 n = entering ? hit.geomNormal : -hit.geomNormal;
             float cos1 = clamp(abs(dot(curRd, n)), 0.0f, 1.0f);
             float dispIor = dispersionIor(mat.specularity, lambdaNm, pc.dispersionStrength);
@@ -311,11 +320,13 @@ void rgCaustics()
             continue;
         }
 
-        // Landed on opaque surface after crystal refraction! Deposit dispersive caustic irradiance onto top of marble pedestal
-        if (didRefract && abs(hit.worldPos.x) < 4.0f && abs(hit.worldPos.z) < 4.0f && hit.worldPos.y > -0.15f)
+        // Landed on top of marble pedestal after crystal refraction! Deposit non-negative CIE XYZ irradiance.
+        if (didRefract && mat.texture == TEX_MARBLE && hit.geomNormal.y > 0.7f &&
+            hit.worldPos.y > -0.10f && hit.worldPos.y < 0.15f &&
+            abs(hit.worldPos.x) < 4.0f && abs(hit.worldPos.z) < 4.0f)
         {
-            float3 rgb = wavelengthToLinearRec709Weight(lambdaNm) * photonFlux;
-            splatCausticAtomic(hit.worldPos, rgb);
+            float3 xyz = wavelengthToCieXyzWeight(lambdaNm) * photonFlux;
+            splatCausticAtomic(hit.worldPos, xyz, seed);
         }
         break;
     }
