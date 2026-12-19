@@ -1137,7 +1137,18 @@ bool RnlRenderer::prepareShowcase(const VkContext& ctx, const RenderSettings& se
     if ((wantRr || wantSr) && effMode != 0u) {
         opt = dlss_.queryOptimalSettings(targetW_, targetH_, effMode, wantRr);
     }
-    return resizeShowcaseRenderTargets(ctx, opt.renderWidth, opt.renderHeight, targetW_, targetH_);
+    const uint32_t prevW = shwRenderW_;
+    const uint32_t prevH = shwRenderH_;
+    if (!resizeShowcaseRenderTargets(ctx, opt.renderWidth, opt.renderHeight, targetW_, targetH_)) {
+        return false;
+    }
+    const bool wantMotionTlas = (settings.tier == RenderTier::Tier4Ultra) && settings.enableMotionBlur &&
+                                cachedAccel_ && cachedAccel_->hasTier4Motion && cachedAccel_->motionTlas.handle;
+    if (settings.tier == RenderTier::Tier4Ultra && cachedAssets_ && cachedAccel_ && wantMotionTlas != tier4BoundMotionTlas_) {
+        vkDeviceWaitIdle(ctx.device);
+        updateTier4Descriptors(ctx, *cachedAssets_, *cachedAccel_, wantMotionTlas);
+    }
+    return true;
 }
 
 void RnlRenderer::destroyShowcaseTargets(const VkContext& ctx) {
@@ -1441,9 +1452,11 @@ void RnlRenderer::updateTier3Descriptors(const VkContext& ctx, const RnlGpuAsset
     }
 }
 
-void RnlRenderer::updateTier4Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel) {
+void RnlRenderer::updateTier4Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel, bool useMotionTlas) {
+    const bool activeMotion = useMotionTlas && accel.hasTier4Motion && accel.motionTlas.handle;
+    tier4BoundMotionTlas_ = activeMotion;
     VkAccelerationStructureKHR t4MainAs =
-        (accel.hasTier4Motion && accel.motionTlas.handle) ? accel.motionTlas.handle
+        activeMotion ? accel.motionTlas.handle
         : (accel.tier4Tlas.handle ? accel.tier4Tlas.handle : accel.tlas.handle);
     VkAccelerationStructureKHR t4CaustAs =
         accel.tier4Tlas.handle ? accel.tier4Tlas.handle
@@ -1965,7 +1978,7 @@ void RnlRenderer::renderToImages(
             if (fp8Ready) t4Flags |= 16u;
             if (settings.fogDensity > 1e-4f) t4Flags |= 32u;
             if (settings.showClasClusters) t4Flags |= 64u;
-            if (cachedAccel_ && cachedAccel_->hasTier4Motion) t4Flags |= 128u;
+            if (motionReady && tier4BoundMotionTlas_) t4Flags |= 128u;
 
             Tier4ExtraParamsCpu t4p{};
             if (nrcReady) {

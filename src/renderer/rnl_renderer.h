@@ -204,7 +204,7 @@ private:
     void updateRtDescriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
     void updateShowcaseDescriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
     void updateTier3Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
-    void updateTier4Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel);
+    void updateTier4Descriptors(const VkContext& ctx, const RnlGpuAssets& assets, const RnlAccelerationStructures& accel, bool useMotionTlas = true);
     void updatePostDescriptors(const VkContext& ctx);
     void dispatchPostOp(VkCommandBuffer cmd, uint32_t setIndex, uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH, uint32_t op, float p0 = 0.0f, float p1 = 0.0f);
 
@@ -248,6 +248,7 @@ private:
     bool prevOrbit_ = false;
     bool hasPrevHeroPose_ = false;
     bool tier4Init_ = false;
+    bool tier4BoundMotionTlas_ = false;
     VkStridedDeviceAddressRegionKHR sbtRaygen_{};
     VkStridedDeviceAddressRegionKHR sbtMiss_{};
     VkStridedDeviceAddressRegionKHR sbtHit_{};

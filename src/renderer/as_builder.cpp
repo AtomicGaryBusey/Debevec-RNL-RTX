@@ -1145,7 +1145,7 @@ bool RnlAccelerationStructures::initTier4Dynamic(
     std::vector<VkClusterAccelerationStructureInstantiateClusterInfoNV> instInfos(numClusters);
     for (uint32_t ci = 0; ci < numClusters; ++ci) {
         instInfos[ci] = {};
-        instInfos[ci].clusterIdOffset = ci;
+        instInfos[ci].clusterIdOffset = 0u; // Template clusterID already encodes ci
         instInfos[ci].geometryIndexOffset = 0;
         instInfos[ci].clusterTemplateAddress = templAddrsPtr[ci];
         instInfos[ci].vertexBuffer = {clasDynVertexBuf.deviceAddress + VkDeviceSize(clasVertBase_[ci]) * sizeof(RnlVertex), sizeof(RnlVertex)};
@@ -1278,14 +1278,14 @@ bool RnlAccelerationStructures::initTier4Dynamic(
         tier4Tlas.deviceAddress = vkGetAccelerationStructureDeviceAddressKHR(ctx.device, &adai);
     }
 
-    // 6. Allocate Hardware Ray Tracing Motion Blur TLAS (VK_NV_ray_tracing_motion_blur)
-    // Driver 621.47 supports up to 3 TLAS instances cleanly with MOTION_BIT_NV:
-    // [0] clasDynPedestalBlasAddr, [1] lssBlas (genworm + coltop), [2] tier4HeroSphereBlas (MATRIX_MOTION_NV).
+    // Hardware Ray Tracing Motion Blur TLAS (VK_NV_ray_tracing_motion_blur)
+    // Spec mandates 160-byte stride for VkAccelerationStructureMotionInstanceNV arrays (sizeof struct is 152 bytes).
+    // 4 instances: [0] clasDynPedestal (STATIC), [1] tier4StaticSphereBlas (STATIC), [2] lssBlas (STATIC), [3] tier4HeroSphereBlas (MATRIX_MOTION).
     if (ctx.caps.hasMotionBlur) {
         motionInstDevBuf = ctx.createBuffer(
-            4u * sizeof(VkAccelerationStructureMotionInstanceNV),
+            4u * 160u,
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, false, 16);
 
         VkAccelerationStructureGeometryInstancesDataKHR instData{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
         instData.data.deviceAddress = motionInstDevBuf.deviceAddress;
@@ -1510,20 +1510,28 @@ void RnlAccelerationStructures::updateTier4DynamicScene(
 
     vkCmdUpdateBuffer(cmd, ptlasDynInstsDevBuf.buffer, 0, sizeof(ptInsts), ptInsts);
 
-    VkAccelerationStructureMotionInstanceNV mInsts[4]{};
+    struct alignas(16) MotionInstanceSlot {
+        VkAccelerationStructureMotionInstanceNV inst{};
+        uint8_t pad[160u - sizeof(VkAccelerationStructureMotionInstanceNV)]{};
+    };
+    static_assert(sizeof(MotionInstanceSlot) == 160u, "Vulkan motion instance array stride must be 160 bytes");
+
+    MotionInstanceSlot mInsts[4]{};
     if (hasTier4Motion) {
-        mInsts[0].type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_STATIC_NV;
-        mInsts[0].data.staticInstance = t4Insts[0];
-        mInsts[1].type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_STATIC_NV;
-        mInsts[1].data.staticInstance = t4Insts[2];
-        mInsts[2].type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_MATRIX_MOTION_NV;
-        mInsts[2].data.matrixMotionInstance.transformT0 = heroT0;
-        mInsts[2].data.matrixMotionInstance.transformT1 = heroT1;
-        mInsts[2].data.matrixMotionInstance.instanceCustomIndex = 4u;
-        mInsts[2].data.matrixMotionInstance.mask = 0xFFu;
-        mInsts[2].data.matrixMotionInstance.instanceShaderBindingTableRecordOffset = 0u;
-        mInsts[2].data.matrixMotionInstance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-        mInsts[2].data.matrixMotionInstance.accelerationStructureReference = tier4HeroSphereBlas.deviceAddress;
+        mInsts[0].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_STATIC_NV;
+        mInsts[0].inst.data.staticInstance = t4Insts[0];
+        mInsts[1].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_STATIC_NV;
+        mInsts[1].inst.data.staticInstance = t4Insts[1];
+        mInsts[2].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_STATIC_NV;
+        mInsts[2].inst.data.staticInstance = t4Insts[2];
+        mInsts[3].inst.type = VK_ACCELERATION_STRUCTURE_MOTION_INSTANCE_TYPE_MATRIX_MOTION_NV;
+        mInsts[3].inst.data.matrixMotionInstance.transformT0 = heroT0;
+        mInsts[3].inst.data.matrixMotionInstance.transformT1 = heroT1;
+        mInsts[3].inst.data.matrixMotionInstance.instanceCustomIndex = 4u;
+        mInsts[3].inst.data.matrixMotionInstance.mask = 0xFFu;
+        mInsts[3].inst.data.matrixMotionInstance.instanceShaderBindingTableRecordOffset = 0u;
+        mInsts[3].inst.data.matrixMotionInstance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        mInsts[3].inst.data.matrixMotionInstance.accelerationStructureReference = tier4HeroSphereBlas.deviceAddress;
         vkCmdUpdateBuffer(cmd, motionInstDevBuf.buffer, 0, sizeof(mInsts), mInsts);
     }
 
@@ -1584,7 +1592,7 @@ void RnlAccelerationStructures::updateTier4DynamicScene(
         bgi.pGeometries = &tGeom;
         bgi.dstAccelerationStructure = motionTlas.handle;
         bgi.scratchData.deviceAddress = motionTlasScratchBuf.deviceAddress;
-        VkAccelerationStructureBuildRangeInfoKHR rng{3, 0, 0, 0};
+        VkAccelerationStructureBuildRangeInfoKHR rng{4, 0, 0, 0};
         const VkAccelerationStructureBuildRangeInfoKHR* pRng = &rng;
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &bgi, &pRng);
     }
